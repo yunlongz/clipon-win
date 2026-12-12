@@ -115,11 +115,10 @@ pub fn paste_clip(
         .get_clip_by_id(&id)
         .ok_or_else(|| "未找到该剪贴板条目".to_string())?;
     write_clip_to_system_clipboard(&state, &clip, plain_text_only, override_text.as_deref())?;
+    let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
+    hide_window_and_trigger_paste(&app, &state, auto_paste);
     state.db.touch_clip_used(&id);
     let _ = app.emit("clips-updated", ());
-
-    let settings = state.db.get_settings();
-    hide_window_and_trigger_paste(&app, &state, settings.auto_paste_on_select);
     Ok(())
 }
 
@@ -423,6 +422,9 @@ pub fn update_app_settings(
     state
         .honor_privacy_flags
         .store(normalized.honor_windows_privacy_flags, Ordering::SeqCst);
+    state
+        .auto_paste_on_select
+        .store(normalized.auto_paste_on_select, Ordering::SeqCst);
     let saved = state.db.save_settings(&normalized)?;
     let _ = register_global_shortcuts(&app, &saved);
     keyboard_hook::update_hook_config(&saved);

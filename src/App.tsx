@@ -41,7 +41,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   shortcutToggle: "Alt+Shift+V",
   shortcutStackPaste: "Alt+Shift+B",
   holdCtrlVEnabled: true,
-  holdCtrlVMs: 300,
+  holdCtrlVMs: 240,
   doubleCtrlEnabled: false,
   captureOnStartup: true,
   monitoringEnabled: true,

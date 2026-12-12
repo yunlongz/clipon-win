@@ -257,10 +257,11 @@ export const SettingsRulesView: React.FC<SettingsRulesViewProps> = ({
                     }}
                     className="px-2 py-1 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[11px] font-mono text-[var(--text-primary)]"
                   >
-                    <option value={220}>220ms（极速）</option>
-                    <option value={300}>300ms（推荐）</option>
+                    <option value={160}>160ms（闪电）</option>
+                    <option value={200}>200ms（极速）</option>
+                    <option value={240}>240ms（推荐）</option>
+                    <option value={300}>300ms（标准）</option>
                     <option value={400}>400ms（稳健）</option>
-                    <option value={500}>500ms（偏慢）</option>
                   </select>
                 )}
                 <input

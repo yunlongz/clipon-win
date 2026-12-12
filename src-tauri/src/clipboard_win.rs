@@ -747,37 +747,58 @@ pub fn focus_target_hwnd(target_hwnd: isize) {
 #[cfg(not(windows))]
 pub fn focus_target_hwnd(_target_hwnd: isize) {}
 
-/// Restores focus to the target application HWND and synthesizes a clean `Ctrl+V` paste keystroke.
+/// Restores focus to the target application HWND (if not already focused) and synthesizes a clean
+/// `Ctrl+V` paste keystroke with zero unnecessary sleep on the non-activating Quick-Select fast path.
 #[cfg(windows)]
 pub fn restore_focus_and_send_paste(target_hwnd: isize) {
     use std::mem::{size_of, zeroed};
+    use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_KEYUP, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU,
         VK_RSHIFT, VK_SHIFT,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     const VK_V_KEY: u16 = 0x56;
-
-    focus_target_hwnd(target_hwnd);
+    static CACHED_SCANCODES: OnceLock<(u16, u16)> = OnceLock::new();
 
     unsafe {
-        // Wait up to 180ms for user to release Alt/Shift if triggered from a global hotkey
+        let &(scan_lctrl, scan_v) = CACHED_SCANCODES.get_or_init(|| {
+            (
+                MapVirtualKeyW(VK_LCONTROL as u32, 0) as u16,
+                MapVirtualKeyW(VK_V_KEY as u32, 0) as u16,
+            )
+        });
+
+        let already_focused =
+            target_hwnd != 0 && GetForegroundWindow() == (target_hwnd as HWND);
+        if !already_focused {
+            focus_target_hwnd(target_hwnd);
+        }
+
+        // Only wait if Alt or Shift is actually held (e.g., global hotkey Alt+Shift+V / Alt+1..9)
+        let mut waited_for_mods = false;
         for _ in 0..12 {
             let alt_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
             let shift_down = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
             if !alt_down && !shift_down {
                 break;
             }
-            thread::sleep(Duration::from_millis(15));
+            waited_for_mods = true;
+            thread::sleep(Duration::from_millis(12));
         }
 
-        thread::sleep(Duration::from_millis(25));
+        // Zero sleep when target window never lost focus (Hold Ctrl+V Quick-Select fast path!);
+        // brief 18ms settle delay only when focus actually switched back from Search overlay.
+        if !already_focused || waited_for_mods {
+            thread::sleep(Duration::from_millis(18));
+        }
 
-        let make_key = |vk: u16, up: bool| -> INPUT {
-            let scan = MapVirtualKeyW(vk as u32, 0) as u16;
+        let make_key = |vk: u16, scan: u16, up: bool| -> INPUT {
             let mut input: INPUT = zeroed();
             input.r#type = INPUT_KEYBOARD;
             input.Anonymous = INPUT_0 {
@@ -794,18 +815,18 @@ pub fn restore_focus_and_send_paste(target_hwnd: isize) {
 
         let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
 
-        // CRITICAL: Only send modifier key-up if that modifier is ACTUALLY pressed right now!
-        // Never send an unmatched VK_LMENU/VK_RMENU keyup, which activates Win32 menu bars and steals caret!
+        // Only release a modifier if it is physically held right now (never send bogus Alt Up!)
         for mod_vk in [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_RCONTROL] {
             if (GetAsyncKeyState(mod_vk as i32) as u16 & 0x8000) != 0 {
-                inputs.push(make_key(mod_vk, true));
+                let sc = MapVirtualKeyW(mod_vk as u32, 0) as u16;
+                inputs.push(make_key(mod_vk, sc, true));
             }
         }
 
-        inputs.push(make_key(VK_LCONTROL, false));
-        inputs.push(make_key(VK_V_KEY, false));
-        inputs.push(make_key(VK_V_KEY, true));
-        inputs.push(make_key(VK_LCONTROL, true));
+        inputs.push(make_key(VK_LCONTROL, scan_lctrl, false));
+        inputs.push(make_key(VK_V_KEY, scan_v, false));
+        inputs.push(make_key(VK_V_KEY, scan_v, true));
+        inputs.push(make_key(VK_LCONTROL, scan_lctrl, true));
 
         SendInput(
             inputs.len() as u32,

@@ -161,7 +161,7 @@ fn default_true() -> bool {
 }
 
 fn default_hold_ctrl_v_ms() -> u32 {
-    300
+    240
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +194,7 @@ impl Default for AppSettings {
             shortcut_toggle: "Alt+Shift+V".to_string(),
             shortcut_stack_paste: "Alt+Shift+B".to_string(),
             hold_ctrl_v_enabled: true,
-            hold_ctrl_v_ms: 300,
+            hold_ctrl_v_ms: 240,
             double_ctrl_enabled: false,
             capture_on_startup: true,
             monitoring_enabled: true,

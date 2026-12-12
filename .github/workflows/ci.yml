@@ -1,0 +1,47 @@
+name: Build & Test Clipon Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install & Test Frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust Unit & Integration Tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Build Release Binary
+        working-directory: src-tauri
+        run: cargo build --release --features tauri/custom-protocol
+
+      - name: Upload Portable Executable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipon-windows-x64-portable
+          path: src-tauri/target/release/clipon-win.exe

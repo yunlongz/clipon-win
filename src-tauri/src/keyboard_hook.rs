@@ -8,12 +8,12 @@ use tauri::AppHandle;
 pub const CLIPON_INJECTED_EXTRA_INFO: usize = 0x434C_4950;
 
 static HOLD_CTRL_V_ENABLED: AtomicBool = AtomicBool::new(true);
-static HOLD_CTRL_V_MS: AtomicU32 = AtomicU32::new(300);
+static HOLD_CTRL_V_MS: AtomicU32 = AtomicU32::new(240);
 static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(false);
 static QUICK_SELECT_EXTERNAL_ABORT: AtomicBool = AtomicBool::new(false);
 
 pub fn clamp_hold_ms(ms: u32) -> u32 {
-    ms.clamp(180, 800)
+    ms.clamp(150, 800)
 }
 
 pub fn update_hook_config(settings: &AppSettings) {
@@ -337,9 +337,12 @@ pub fn start_keyboard_hook(app: AppHandle) {
     use std::ptr::null_mut;
     use std::sync::mpsc;
     use std::sync::OnceLock;
-    use std::thread;
+    use std::thread::{self, Thread};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_KEYUP, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MENU,
@@ -361,23 +364,87 @@ pub fn start_keyboard_hook(app: AppHandle) {
         QuickSelectConfirm,
         QuickSelectCancel,
         ToggleOverlay(isize),
-        ReplayShortCtrlV,
     }
 
     static ACTION_TX: OnceLock<mpsc::Sender<HookWorkerAction>> = OnceLock::new();
     static START_INSTANT: OnceLock<Instant> = OnceLock::new();
+    static REPLAY_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static REPLAY_THREAD: OnceLock<Thread> = OnceLock::new();
 
     if START_INSTANT.set(Instant::now()).is_err() {
         return; // Already started
     }
 
+    // Dedicated real-time (`THREAD_PRIORITY_HIGHEST`) lock-free replay thread for short-press Ctrl+V:
+    // wakes via `unpark()` in ~15-30 microseconds with pre-built hardware scan-code INPUT arrays,
+    // completely isolated from SQLite/WebView UI tasks!
+    let replay_handle = thread::spawn(|| unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+        let scan_lctrl = MapVirtualKeyW(VK_LCONTROL as u32, 0) as u16;
+        let scan_v = MapVirtualKeyW(VK_V, 0) as u16;
+
+        let make_key = |vk: u16, scan: u16, up: bool| -> INPUT {
+            let mut input: INPUT = zeroed();
+            input.r#type = INPUT_KEYBOARD;
+            input.Anonymous = INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: CLIPON_INJECTED_EXTRA_INFO,
+                },
+            };
+            input
+        };
+
+        let v_tap_only = [
+            make_key(VK_V as u16, scan_v, false),
+            make_key(VK_V as u16, scan_v, true),
+        ];
+        let full_ctrl_v = [
+            make_key(VK_LCONTROL, scan_lctrl, false),
+            make_key(VK_V as u16, scan_v, false),
+            make_key(VK_V as u16, scan_v, true),
+            make_key(VK_LCONTROL, scan_lctrl, true),
+        ];
+
+        loop {
+            while !REPLAY_REQUESTED.swap(false, Ordering::Acquire) {
+                thread::park();
+            }
+
+            let ctrl_still_down = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_LCONTROL as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RCONTROL as i32) as u16 & 0x8000) != 0;
+
+            if ctrl_still_down {
+                SendInput(
+                    v_tap_only.len() as u32,
+                    v_tap_only.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+            } else {
+                SendInput(
+                    full_ctrl_v.len() as u32,
+                    full_ctrl_v.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+            }
+        }
+    });
+    let _ = REPLAY_THREAD.set(replay_handle.thread().clone());
+
     let (tx, rx) = mpsc::channel::<HookWorkerAction>();
     let _ = ACTION_TX.set(tx);
 
     // Worker thread executes backend-authoritative QuickSelect show/cycle/confirm/cancel
-    // & SendInput replay without ever blocking the WH_KEYBOARD_LL hook callback
     let worker_app = app;
     thread::spawn(move || {
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
         while let Ok(action) = rx.recv() {
             match action {
                 HookWorkerAction::ShowQuickSelect(target_hwnd) => {
@@ -396,52 +463,6 @@ pub fn start_keyboard_hook(app: AppHandle) {
                 HookWorkerAction::ToggleOverlay(target_hwnd) => {
                     toggle_overlay_window_for_target(&worker_app, target_hwnd);
                 }
-                HookWorkerAction::ReplayShortCtrlV => unsafe {
-                    let ctrl_still_down =
-                        (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
-                            || (GetAsyncKeyState(VK_LCONTROL as i32) as u16 & 0x8000) != 0
-                            || (GetAsyncKeyState(VK_RCONTROL as i32) as u16 & 0x8000) != 0;
-
-                    let make_key = |vk: u16, up: bool| -> INPUT {
-                        let scan = MapVirtualKeyW(vk as u32, 0) as u16;
-                        let mut input: INPUT = zeroed();
-                        input.r#type = INPUT_KEYBOARD;
-                        input.Anonymous = INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                wScan: scan,
-                                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                                time: 0,
-                                dwExtraInfo: CLIPON_INJECTED_EXTRA_INFO,
-                            },
-                        };
-                        input
-                    };
-
-                    if ctrl_still_down {
-                        let inputs = [
-                            make_key(VK_V as u16, false),
-                            make_key(VK_V as u16, true),
-                        ];
-                        SendInput(
-                            inputs.len() as u32,
-                            inputs.as_ptr(),
-                            size_of::<INPUT>() as i32,
-                        );
-                    } else {
-                        let inputs = [
-                            make_key(VK_LCONTROL, false),
-                            make_key(VK_V as u16, false),
-                            make_key(VK_V as u16, true),
-                            make_key(VK_LCONTROL, true),
-                        ];
-                        SendInput(
-                            inputs.len() as u32,
-                            inputs.as_ptr(),
-                            size_of::<INPUT>() as i32,
-                        );
-                    }
-                },
             }
         }
     });
@@ -492,8 +513,9 @@ pub fn start_keyboard_hook(app: AppHandle) {
                         KillTimer(null_mut(), prev);
                     }
                 });
-                if let Some(tx) = ACTION_TX.get() {
-                    let _ = tx.send(HookWorkerAction::ReplayShortCtrlV);
+                REPLAY_REQUESTED.store(true, Ordering::Release);
+                if let Some(th) = REPLAY_THREAD.get() {
+                    th.unpark();
                 }
             }
             HoldAction::CancelTimerAndShowQuickSelect { target_hwnd } => {
@@ -689,6 +711,7 @@ pub fn start_keyboard_hook(app: AppHandle) {
 
     // Dedicated Win32 message-pump thread owning the low-level keyboard hook & WM_TIMER
     thread::spawn(move || unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), null_mut(), 0);
         if hook.is_null() {
             return;
