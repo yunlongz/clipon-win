@@ -86,6 +86,7 @@ export interface AppSettings {
   shortcutStackPaste: string;
   holdCtrlVEnabled: boolean;
   holdCtrlVMs: number;
+  releaseCtrlToPaste: boolean;
   doubleCtrlEnabled: boolean;
   captureOnStartup: boolean;
   monitoringEnabled: boolean;

@@ -9,15 +9,16 @@ pub mod stack;
 pub mod sync;
 
 use crate::clipboard_win::{
-    capture_current_clipboard_with_retry, focus_target_hwnd, get_clipboard_sequence,
-    get_foreground_hwnd, hide_window_win32, is_window_visible_win32, restore_focus_and_send_paste,
+    capture_current_clipboard_with_retry, get_clipboard_sequence, get_foreground_hwnd,
+    hide_window_win32, is_window_visible_win32, restore_focus_and_send_paste_ext,
     show_window_and_activate, show_window_topmost_no_activate,
 };
 use crate::commands::{execute_pop_and_paste_stack, write_clip_to_system_clipboard};
 use crate::db::AppDatabase;
 use crate::models::{AppSettings, ClipItem};
 use crate::stack::PasteStackManager;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use chrono::Utc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -33,9 +34,30 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 /// Reading this atomic avoids cross-thread `WebviewWindow::hwnd()` calls (which would deadlock
 /// inside `WH_KEYBOARD_LL`!).
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_OVERLAY_SHOWN_EPOCH_MS: AtomicI64 = AtomicI64::new(0);
+static PREVENT_BLUR_AUTO_HIDE: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HAD_FOREGROUND: AtomicBool = AtomicBool::new(false);
+static POPUP_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn main_window_hwnd() -> isize {
     MAIN_WINDOW_HWND.load(Ordering::Relaxed)
+}
+
+pub fn is_popup_picker_open() -> bool {
+    POPUP_PICKER_OPEN.load(Ordering::Relaxed)
+}
+
+pub fn mark_overlay_shown_now() {
+    LAST_OVERLAY_SHOWN_EPOCH_MS.store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+    OVERLAY_HAD_FOREGROUND.store(false, Ordering::Relaxed);
+    POPUP_PICKER_OPEN.store(true, Ordering::Relaxed);
+}
+
+pub fn set_prevent_blur_auto_hide(prevent: bool) {
+    PREVENT_BLUR_AUTO_HIDE.store(prevent, Ordering::Relaxed);
+    if prevent {
+        POPUP_PICKER_OPEN.store(false, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +96,13 @@ pub struct QuickSelectOpenPayload {
 }
 
 pub fn hide_main_window(app: &AppHandle) {
+    OVERLAY_HAD_FOREGROUND.store(false, Ordering::Relaxed);
+    POPUP_PICKER_OPEN.store(false, Ordering::Relaxed);
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.quick_select.lock() {
+            *guard = None;
+        }
+    }
     hide_window_win32(main_window_hwnd());
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
@@ -94,6 +123,7 @@ pub fn toggle_overlay_window_for_target(app: &AppHandle, target_hwnd: isize) {
         hide_main_window(app);
     } else {
         record_target_hwnd_if_external(app, target_hwnd);
+        mark_overlay_shown_now();
         let _ = win.show();
         let _ = win.unminimize();
         show_window_and_activate(main_window_hwnd());
@@ -110,6 +140,7 @@ pub fn show_overlay_window_for_target(app: &AppHandle, target_hwnd: isize, quick
         return;
     };
     record_target_hwnd_if_external(app, target_hwnd);
+    mark_overlay_shown_now();
     if quick_select {
         show_window_topmost_no_activate(main_window_hwnd());
     } else {
@@ -145,6 +176,7 @@ pub fn start_quick_select_session(app: &AppHandle, target_hwnd: isize) {
         });
     }
 
+    mark_overlay_shown_now();
     show_window_topmost_no_activate(main_window_hwnd());
     let _ = app.emit(
         "quick-select-open",
@@ -153,6 +185,31 @@ pub fn start_quick_select_session(app: &AppHandle, target_hwnd: isize) {
             selected_index: 0,
         },
     );
+}
+
+/// Default behavior on releasing `Ctrl` after Hold `Ctrl+V`: keep the overlay open (and preserve
+/// `state.quick_select` so Enter / ↑ / ↓ / Esc work even if Windows keeps focus in the editor!)
+/// and activate it so the user can single-click an item, press Enter, or press Esc!
+pub fn activate_overlay_after_quick_select(app: &AppHandle) {
+    mark_overlay_shown_now();
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+    }
+    show_window_and_activate(main_window_hwnd());
+    let _ = app.emit("quick-select-stay-open", ());
+}
+
+pub fn sync_quick_select_index_from_ui(app: &AppHandle, index: usize) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.quick_select.lock() {
+            if let Some(session) = guard.as_mut() {
+                if index < session.clips.len() {
+                    session.index = index;
+                }
+            }
+        }
+    }
 }
 
 /// Advances or reverses the backend-authoritative Quick-Select index and notifies the UI.
@@ -197,17 +254,18 @@ pub fn confirm_quick_select_session(app: &AppHandle) {
     };
 
     let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
-    if auto_paste {
-        focus_target_hwnd(session.target_hwnd);
-    }
+    let was_already_fg = get_foreground_hwnd() == session.target_hwnd;
 
-    // Instant non-blocking Win32 hide (< 0.05ms) so overlay disappears immediately on Ctrl release
+    // Instant non-blocking Win32 hide (< 0.05ms) BEFORE restoring focus so hiding WebView2
+    // never blurs the target editor's child control!
+    OVERLAY_HAD_FOREGROUND.store(false, Ordering::Relaxed);
+    POPUP_PICKER_OPEN.store(false, Ordering::Relaxed);
     hide_window_win32(main_window_hwnd());
 
     if let Some(clip) = session.clips.get(session.index) {
         if write_clip_to_system_clipboard(&state, clip, false, None).is_ok() {
             if auto_paste {
-                restore_focus_and_send_paste(session.target_hwnd);
+                restore_focus_and_send_paste_ext(session.target_hwnd, !was_already_fg);
             }
             let clip_id = clip.id.clone();
             let db = state.db.clone();
@@ -376,11 +434,21 @@ fn spawn_clipboard_monitor(app: AppHandle, capture_on_startup: bool) {
                 continue;
             };
 
-            // Passively track the active non-Clipon window HWND for seamless focus restoration
+            // Passively track the active non-Clipon window HWND for seamless focus restoration.
+            // Only auto-hide on focus loss AFTER Clipon actually held foreground at least once
+            // (so Windows ForegroundLockTimeout never causes premature auto-close!).
             let fg = get_foreground_hwnd();
             let main_hwnd = main_window_hwnd();
-            if fg != 0 && fg != main_hwnd {
+            if fg != 0 && fg == main_hwnd {
+                OVERLAY_HAD_FOREGROUND.store(true, Ordering::Relaxed);
+            } else if fg != 0 && fg != main_hwnd {
                 state.last_target_hwnd.store(fg, Ordering::SeqCst);
+                if OVERLAY_HAD_FOREGROUND.load(Ordering::Relaxed)
+                    && !PREVENT_BLUR_AUTO_HIDE.load(Ordering::Relaxed)
+                    && !state.writing_self_clipboard.load(Ordering::Relaxed)
+                {
+                    hide_main_window(&app);
+                }
             }
 
             // Pause sequence inspection while Clipon itself is mid-write to the clipboard
@@ -486,14 +554,35 @@ pub fn run() {
                 }
             }
 
-            // Intercept window close -> hide to system tray instead of terminating daemon
+            // Intercept window close -> hide to system tray; auto-hide on focus loss in History/Stack popup mode
             if let Some(main_win) = app.get_webview_window("main") {
-                let win_clone = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_for_ev = app.handle().clone();
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = win_clone.hide();
+                        cancel_quick_select_session(&app_for_ev, true);
                     }
+                    WindowEvent::Focused(false) => {
+                        if PREVENT_BLUR_AUTO_HIDE.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let now = Utc::now().timestamp_millis();
+                        if now - LAST_OVERLAY_SHOWN_EPOCH_MS.load(Ordering::Relaxed) < 380 {
+                            return;
+                        }
+                        if let Some(st) = app_for_ev.try_state::<AppState>() {
+                            let in_quick = st
+                                .quick_select
+                                .lock()
+                                .map(|g| g.is_some())
+                                .unwrap_or(false);
+                            if in_quick || st.writing_self_clipboard.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        hide_main_window(&app_for_ev);
+                    }
+                    _ => {}
                 });
             }
 
@@ -530,6 +619,8 @@ pub fn run() {
             commands::run_e2ee_sync,
             commands::hide_overlay,
             commands::cancel_quick_select,
+            commands::set_prevent_blur_hide,
+            commands::sync_picker_index,
             commands::open_url_in_browser,
             commands::create_manual_clip,
         ])

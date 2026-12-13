@@ -1,6 +1,7 @@
 use crate::clipboard_win::{
-    focus_target_hwnd, get_clipboard_sequence, get_foreground_hwnd, restore_focus_and_send_paste,
-    write_files_to_clipboard, write_image_png_to_clipboard, write_text_to_clipboard,
+    get_clipboard_sequence, get_foreground_hwnd, restore_focus_and_send_paste,
+    restore_focus_and_send_paste_ext, write_files_to_clipboard, write_image_png_to_clipboard,
+    write_text_to_clipboard,
 };
 use crate::db::render_snippet_template;
 use crate::keyboard_hook;
@@ -34,14 +35,13 @@ where
 
 fn hide_window_and_trigger_paste(app: &AppHandle, state: &AppState, auto_paste: bool) {
     let target_hwnd = state.last_target_hwnd.load(Ordering::SeqCst);
-    if auto_paste {
-        // Hand foreground lock back to target window BEFORE hiding Clipon!
-        focus_target_hwnd(target_hwnd);
-    }
+    let was_already_fg = get_foreground_hwnd() == target_hwnd;
+    // Hide Clipon FIRST, then activate target_hwnd (with 0xE8 foreground-lock unlock) so hiding
+    // WebView2 never causes a secondary Z-order deactivation of target_hwnd's child text control!
     crate::hide_main_window(app);
     if auto_paste {
         thread::spawn(move || {
-            restore_focus_and_send_paste(target_hwnd);
+            restore_focus_and_send_paste_ext(target_hwnd, !was_already_fg);
         });
     }
 }
@@ -110,6 +110,11 @@ pub fn paste_clip(
     plain_text_only: bool,
     override_text: Option<String>,
 ) -> Result<(), String> {
+    keyboard_hook::abort_quick_select_mode();
+    if let Ok(mut guard) = state.quick_select.lock() {
+        *guard = None;
+    }
+
     let clip = state
         .db
         .get_clip_by_id(&id)
@@ -117,6 +122,7 @@ pub fn paste_clip(
     write_clip_to_system_clipboard(&state, &clip, plain_text_only, override_text.as_deref())?;
     let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
     hide_window_and_trigger_paste(&app, &state, auto_paste);
+    let _ = app.emit("quick-select-cancel", ());
     state.db.touch_clip_used(&id);
     let _ = app.emit("clips-updated", ());
     Ok(())
@@ -459,6 +465,18 @@ pub fn hide_overlay(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn cancel_quick_select(app: AppHandle) -> Result<(), String> {
     crate::cancel_quick_select_session(&app, false);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_prevent_blur_hide(prevent: bool) -> Result<(), String> {
+    crate::set_prevent_blur_auto_hide(prevent);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sync_picker_index(app: AppHandle, index: usize) -> Result<(), String> {
+    crate::sync_quick_select_index_from_ui(&app, index);
     Ok(())
 }
 

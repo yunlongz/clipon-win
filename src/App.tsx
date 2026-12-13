@@ -42,6 +42,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   shortcutStackPaste: "Alt+Shift+B",
   holdCtrlVEnabled: true,
   holdCtrlVMs: 240,
+  releaseCtrlToPaste: false,
   doubleCtrlEnabled: false,
   captureOnStartup: true,
   monitoringEnabled: true,
@@ -119,6 +120,15 @@ export const App: React.FC = () => {
   const selectedIndexRef = useRef<number>(0);
   const quickSelectRef = useRef<boolean>(false);
   const categoryRef = useRef<CategoryFilter>("all");
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      const prevent =
+        activeTab === "settings" || activeTab === "snippets" || showComposer;
+      cliponApi.setPreventBlurHide(prevent).catch(() => {});
+    }
+  }, [activeTab, showComposer]);
 
   useEffect(() => {
     clipsRef.current = clips;
@@ -195,6 +205,7 @@ export const App: React.FC = () => {
       }),
       listen<{ clips: ClipItem[]; selectedIndex: number }>("quick-select-open", (ev) => {
         const payload = ev.payload;
+        lastPointerPosRef.current = null;
         quickSelectRef.current = true;
         setQuickSelectMode(true);
         setActiveTab("history");
@@ -209,6 +220,7 @@ export const App: React.FC = () => {
       }),
       listen<boolean>("overlay-shown", (ev) => {
         const isQuick = ev.payload === true;
+        lastPointerPosRef.current = null;
         quickSelectRef.current = isQuick;
         setQuickSelectMode(isQuick);
         setActiveTab("history");
@@ -223,12 +235,17 @@ export const App: React.FC = () => {
       }),
       listen<number>("quick-select-index", (ev) => {
         const next = typeof ev.payload === "number" ? ev.payload : 0;
+        lastPointerPosRef.current = null;
         selectedIndexRef.current = next;
         setSelectedIndex(next);
         requestAnimationFrame(() => {
           const row = listContainerRef.current?.querySelector(`[data-clip-idx="${next}"]`);
           row?.scrollIntoView({ block: "nearest" });
         });
+      }),
+      listen("quick-select-stay-open", () => {
+        quickSelectRef.current = false;
+        setQuickSelectMode(false);
       }),
       listen("quick-select-cancel", () => {
         quickSelectRef.current = false;
@@ -643,7 +660,7 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Quick-Select Mode Banner (Hold Ctrl+V -> Tap V -> Release Ctrl) */}
+        {/* Quick-Select Mode Banner */}
         {quickSelectMode && activeTab === "history" && (
           <div className="px-4 py-1.5 bg-[var(--accent)]/15 border-b border-[var(--accent)]/35 flex items-center justify-between text-[11.5px] text-[var(--text-primary)]">
             <div className="flex items-center gap-2">
@@ -651,8 +668,14 @@ export const App: React.FC = () => {
               <span className="font-semibold text-[var(--accent)]">极速选贴模式</span>
               <span className="text-[var(--text-secondary)]">
                 继续点 <kbd className="keycap">V</kbd> 切换下一条（<kbd className="keycap">⇧V</kbd> 上一条）·{" "}
-                <strong className="text-[var(--text-primary)]">松开 Ctrl 立即粘贴</strong> ·{" "}
-                <kbd className="keycap">Esc</kbd> 取消
+                {settings.releaseCtrlToPaste ? (
+                  <strong className="text-[var(--text-primary)]">松开 Ctrl 立即粘贴</strong>
+                ) : (
+                  <strong className="text-[var(--text-primary)]">
+                    单击条目或按 <kbd className="keycap">↵</kbd> 立即粘贴并关闭
+                  </strong>
+                )}{" "}
+                · <kbd className="keycap">Esc</kbd> 取消
               </span>
             </div>
             <button
@@ -733,9 +756,32 @@ export const App: React.FC = () => {
                       <button
                         key={clip.id}
                         data-clip-idx={idx}
-                        onClick={() => setSelectedIndex(idx)}
-                        onDoubleClick={() => handlePaste(clip, false)}
-                        className={`w-full text-left px-2.5 py-2 rounded-lg border transition flex items-start gap-2.5 ${
+                        onMouseMove={(e) => {
+                          const prev = lastPointerPosRef.current;
+                          if (!prev) {
+                            lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+                            return;
+                          }
+                          if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) >= 4) {
+                            lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+                            if (selectedIndexRef.current !== idx) {
+                              selectedIndexRef.current = idx;
+                              setSelectedIndex(idx);
+                              if (isTauriRuntime()) {
+                                cliponApi.syncPickerIndex(idx).catch(() => {});
+                              }
+                            }
+                          }
+                        }}
+                        onClick={(e) => handlePaste(clip, e.shiftKey)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          exitQuickSelect();
+                          selectedIndexRef.current = idx;
+                          setSelectedIndex(idx);
+                        }}
+                        title="左键单击立即粘贴并关闭 · Shift+单击纯文本粘贴 · 右键仅固定预览"
+                        className={`group w-full text-left px-2.5 py-2 rounded-lg border transition flex items-start gap-2.5 ${
                           isSelected
                             ? "bg-[var(--accent-soft)] border-[var(--accent)]/45"
                             : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
@@ -760,14 +806,29 @@ export const App: React.FC = () => {
                         </div>
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
-                          {idx < 9 && (
-                            <kbd className="text-[9.5px] font-mono px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
-                              Alt+{idx + 1}
-                            </kbd>
-                          )}
-                          {clip.isPinned && (
-                            <Pin className="w-3 h-3 text-[var(--accent)] fill-current" />
-                          )}
+                          <div className="flex items-center gap-1">
+                            <span
+                              role="button"
+                              tabIndex={-1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleTogglePin(clip);
+                              }}
+                              title={clip.isPinned ? "取消固定" : "固定条目 (Ctrl+P)"}
+                              className={`p-0.5 rounded transition ${
+                                clip.isPinned
+                                  ? "text-[var(--accent)] opacity-100"
+                                  : "text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <Pin className={`w-3 h-3 ${clip.isPinned ? "fill-current" : ""}`} />
+                            </span>
+                            {idx < 9 && (
+                              <kbd className="text-[9.5px] font-mono px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+                                Alt+{idx + 1}
+                              </kbd>
+                            )}
+                          </div>
                         </div>
                       </button>
                     );
@@ -843,10 +904,10 @@ export const App: React.FC = () => {
         <footer className="h-7 px-4 border-t border-[var(--border-subtle)] bg-[var(--bg-shell)] flex items-center justify-between text-[10.5px] text-[var(--text-muted)] shrink-0">
           <div className="flex items-center gap-3">
             <span>
-              <kbd className="keycap">↑↓</kbd> 选择
+              <kbd className="keycap">单击</kbd> / <kbd className="keycap">↵</kbd> 粘贴并关闭
             </span>
             <span>
-              <kbd className="keycap">↵</kbd> 粘贴
+              <kbd className="keycap">↑↓</kbd> / 悬停 预览
             </span>
             <span>
               <kbd className="keycap">⇧↵</kbd> 纯文本粘贴
@@ -856,9 +917,6 @@ export const App: React.FC = () => {
             </span>
             <span>
               <kbd className="keycap">Ctrl+S</kbd> 入粘贴栈
-            </span>
-            <span>
-              <kbd className="keycap">Ctrl+1~4</kbd> 切页
             </span>
           </div>
           <div className="flex items-center gap-3">

@@ -693,27 +693,34 @@ pub fn show_window_and_activate(hwnd_val: isize) {
 pub fn show_window_and_activate(_hwnd_val: isize) {}
 
 /// Transfers foreground focus to `target_hwnd` using `AttachThreadInput`.
-/// Best called BEFORE hiding Clipon's own window so Clipon still holds the foreground lock.
+/// Returns `true` if focus actually had to be switched from another window, `false` if `target_hwnd`
+/// was ALREADY the foreground window.
 #[cfg(windows)]
-pub fn focus_target_hwnd(target_hwnd: isize) {
+pub fn focus_target_hwnd(target_hwnd: isize) -> bool {
+    use std::mem::{size_of, zeroed};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
+    const VK_UNASSIGNED_UNLOCK: u16 = 0xE8;
+
     if target_hwnd == 0 {
-        return;
+        return false;
     }
     unsafe {
         let hwnd = target_hwnd as HWND;
         if IsWindow(hwnd) == 0 {
-            return;
+            return false;
         }
         let fg = GetForegroundWindow();
         if fg == hwnd {
-            return; // Already foreground — do not touch focus or disturb active caret!
+            return false; // Already foreground — do not touch focus or disturb active caret!
         }
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -733,6 +740,29 @@ pub fn focus_target_hwnd(target_hwnd: isize) {
             AttachThreadInput(cur_tid, target_tid, 1);
         }
 
+        // Unlock win32k foreground lock even when a mouse click went to out-of-process msedgewebview2.exe
+        let make_unlock = |up: bool| -> INPUT {
+            let mut input: INPUT = zeroed();
+            input.r#type = INPUT_KEYBOARD;
+            input.Anonymous = INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_UNASSIGNED_UNLOCK,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: crate::keyboard_hook::CLIPON_INJECTED_EXTRA_INFO,
+                },
+            };
+            input
+        };
+        let unlock_inputs = [make_unlock(false), make_unlock(true)];
+        SendInput(
+            unlock_inputs.len() as u32,
+            unlock_inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
 
         if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
@@ -741,27 +771,30 @@ pub fn focus_target_hwnd(target_hwnd: isize) {
         if fg_tid != 0 && fg_tid != cur_tid {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
+        true
     }
 }
 
 #[cfg(not(windows))]
-pub fn focus_target_hwnd(_target_hwnd: isize) {}
+pub fn focus_target_hwnd(_target_hwnd: isize) -> bool {
+    false
+}
 
 /// Restores focus to the target application HWND (if not already focused) and synthesizes a clean
-/// `Ctrl+V` paste keystroke with zero unnecessary sleep on the non-activating Quick-Select fast path.
+/// `Ctrl+V` paste keystroke. Pass `switched_focus_earlier = true` if `focus_target_hwnd` was just
+/// called prior to hiding Clipon (e.g. after a mouse click activated Clipon), ensuring the target
+/// window has 35ms to process `WM_ACTIVATE` and restore child-control caret focus before paste!
 #[cfg(windows)]
-pub fn restore_focus_and_send_paste(target_hwnd: isize) {
+pub fn restore_focus_and_send_paste_ext(target_hwnd: isize, switched_focus_earlier: bool) {
     use std::mem::{size_of, zeroed};
     use std::sync::OnceLock;
     use std::thread;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_KEYUP, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU,
         VK_RSHIFT, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     const VK_V_KEY: u16 = 0x56;
     static CACHED_SCANCODES: OnceLock<(u16, u16)> = OnceLock::new();
@@ -774,11 +807,8 @@ pub fn restore_focus_and_send_paste(target_hwnd: isize) {
             )
         });
 
-        let already_focused =
-            target_hwnd != 0 && GetForegroundWindow() == (target_hwnd as HWND);
-        if !already_focused {
-            focus_target_hwnd(target_hwnd);
-        }
+        let switched_now = focus_target_hwnd(target_hwnd);
+        let focus_changed = switched_focus_earlier || switched_now;
 
         // Only wait if Alt or Shift is actually held (e.g., global hotkey Alt+Shift+V / Alt+1..9)
         let mut waited_for_mods = false;
@@ -792,10 +822,10 @@ pub fn restore_focus_and_send_paste(target_hwnd: isize) {
             thread::sleep(Duration::from_millis(12));
         }
 
-        // Zero sleep when target window never lost focus (Hold Ctrl+V Quick-Select fast path!);
-        // brief 18ms settle delay only when focus actually switched back from Search overlay.
-        if !already_focused || waited_for_mods {
-            thread::sleep(Duration::from_millis(18));
+        // Zero sleep when target window never lost focus; 35ms settle delay when focus switched
+        // back from Clipon (e.g. mouse single-click or Search mode) so target child editor regains caret!
+        if focus_changed || waited_for_mods {
+            thread::sleep(Duration::from_millis(35));
         }
 
         let make_key = |vk: u16, scan: u16, up: bool| -> INPUT {
@@ -834,6 +864,13 @@ pub fn restore_focus_and_send_paste(target_hwnd: isize) {
             size_of::<INPUT>() as i32,
         );
     }
+}
+
+#[cfg(not(windows))]
+pub fn restore_focus_and_send_paste_ext(_target_hwnd: isize, _switched_focus_earlier: bool) {}
+
+pub fn restore_focus_and_send_paste(target_hwnd: isize) {
+    restore_focus_and_send_paste_ext(target_hwnd, false);
 }
 
 #[cfg(not(windows))]

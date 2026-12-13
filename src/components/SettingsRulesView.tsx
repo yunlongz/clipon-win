@@ -243,7 +243,7 @@ export const SettingsRulesView: React.FC<SettingsRulesViewProps> = ({
                   长按 <kbd className="keycap">Ctrl+V</kbd> 呼出剪贴板历史（推荐）
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  短按正常粘贴；按住弹出面板后，保持按住 Ctrl 继续点 <kbd className="keycap">V</kbd> 切换选项，松开 <kbd className="keycap">Ctrl</kbd> 立即粘贴（<kbd className="keycap">Esc</kbd> 取消）。
+                  短按正常粘贴；长按弹出历史面板（按住 Ctrl 点 <kbd className="keycap">V</kbd> 可快速切换），松开 Ctrl 后窗口保持打开，<strong>鼠标单击条目或按 Enter</strong> 立即粘贴并关闭。
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -276,6 +276,33 @@ export const SettingsRulesView: React.FC<SettingsRulesViewProps> = ({
                 />
               </div>
             </div>
+
+            {settings.holdCtrlVEnabled && (
+              <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] cursor-pointer">
+                <div>
+                  <div className="text-xs text-[var(--text-primary)]">
+                    松开 <kbd className="keycap">Ctrl</kbd> 时立即自动粘贴并关闭（类 Alt+Tab 松手即贴模式）
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                    默认关闭：松开 Ctrl 不会关闭窗口，方便从容浏览并单击/回车确认；开启后松开 Ctrl 直接粘贴高亮项。
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.releaseCtrlToPaste}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    await onSettingsChange({ ...settings, releaseCtrlToPaste: next });
+                    onNotify(
+                      next
+                        ? "已开启「松开 Ctrl 自动粘贴并关闭」"
+                        : "已切换为默认模式：松开 Ctrl 保持窗口，单击或回车粘贴关闭"
+                    );
+                  }}
+                  className="accent-[var(--accent)] shrink-0"
+                />
+              </label>
+            )}
 
             <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)]">
               <div>

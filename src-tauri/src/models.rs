@@ -174,6 +174,8 @@ pub struct AppSettings {
     #[serde(default = "default_hold_ctrl_v_ms")]
     pub hold_ctrl_v_ms: u32,
     #[serde(default)]
+    pub release_ctrl_to_paste: bool,
+    #[serde(default)]
     pub double_ctrl_enabled: bool,
     #[serde(default = "default_true")]
     pub capture_on_startup: bool,
@@ -195,6 +197,7 @@ impl Default for AppSettings {
             shortcut_stack_paste: "Alt+Shift+B".to_string(),
             hold_ctrl_v_enabled: true,
             hold_ctrl_v_ms: 240,
+            release_ctrl_to_paste: false,
             double_ctrl_enabled: false,
             capture_on_startup: true,
             monitoring_enabled: true,

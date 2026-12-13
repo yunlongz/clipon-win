@@ -9,6 +9,7 @@ pub const CLIPON_INJECTED_EXTRA_INFO: usize = 0x434C_4950;
 
 static HOLD_CTRL_V_ENABLED: AtomicBool = AtomicBool::new(true);
 static HOLD_CTRL_V_MS: AtomicU32 = AtomicU32::new(240);
+static RELEASE_CTRL_TO_PASTE: AtomicBool = AtomicBool::new(false);
 static DOUBLE_CTRL_ENABLED: AtomicBool = AtomicBool::new(false);
 static QUICK_SELECT_EXTERNAL_ABORT: AtomicBool = AtomicBool::new(false);
 
@@ -19,6 +20,7 @@ pub fn clamp_hold_ms(ms: u32) -> u32 {
 pub fn update_hook_config(settings: &AppSettings) {
     HOLD_CTRL_V_ENABLED.store(settings.hold_ctrl_v_enabled, Ordering::SeqCst);
     HOLD_CTRL_V_MS.store(clamp_hold_ms(settings.hold_ctrl_v_ms), Ordering::SeqCst);
+    RELEASE_CTRL_TO_PASTE.store(settings.release_ctrl_to_paste, Ordering::SeqCst);
     DOUBLE_CTRL_ENABLED.store(settings.double_ctrl_enabled, Ordering::SeqCst);
 }
 
@@ -35,6 +37,7 @@ pub enum HoldAction {
     CancelTimerAndShowQuickSelect { target_hwnd: isize },
     QuickSelectCycle { delta: i32 },
     QuickSelectConfirm,
+    QuickSelectStayOpen,
     QuickSelectCancel,
 }
 
@@ -191,8 +194,10 @@ impl HoldCtrlVMachine {
 
     /// Handles `Ctrl` being released.
     /// - If `Pending`: fast typist (`Ctrl↓ V↓ Ctrl↑ V↑`) -> replay normal `Ctrl+V`.
-    /// - If `QuickSelect`: user released `Ctrl` -> confirm & paste the selected item!
-    pub fn on_ctrl_up(&mut self) -> HoldAction {
+    /// - If `QuickSelect`:
+    ///   - when `release_to_paste == true`: confirm & paste immediately!
+    ///   - when `release_to_paste == false` (default): keep overlay open & activate it so user can single-click or press Enter!
+    pub fn on_ctrl_up(&mut self, release_to_paste: bool) -> HoldAction {
         match self.state {
             HoldCtrlVState::Pending { .. } => {
                 self.state = HoldCtrlVState::SwallowNextVUp;
@@ -204,7 +209,11 @@ impl HoldCtrlVMachine {
                 } else {
                     HoldCtrlVState::Idle
                 };
-                HoldAction::QuickSelectConfirm
+                if release_to_paste {
+                    HoldAction::QuickSelectConfirm
+                } else {
+                    HoldAction::QuickSelectStayOpen
+                }
             }
             _ => HoldAction::None,
         }
@@ -329,7 +338,8 @@ impl DoubleCtrlDetector {
 #[cfg(windows)]
 pub fn start_keyboard_hook(app: AppHandle) {
     use crate::{
-        cancel_quick_select_session, confirm_quick_select_session, cycle_quick_select_session,
+        activate_overlay_after_quick_select, cancel_quick_select_session,
+        confirm_quick_select_session, cycle_quick_select_session, is_popup_picker_open,
         main_window_hwnd, start_quick_select_session, toggle_overlay_window_for_target,
     };
     use std::cell::{Cell, RefCell};
@@ -362,6 +372,7 @@ pub fn start_keyboard_hook(app: AppHandle) {
         ShowQuickSelect(isize),
         QuickSelectCycle(i32),
         QuickSelectConfirm,
+        QuickSelectStayOpen,
         QuickSelectCancel,
         ToggleOverlay(isize),
     }
@@ -457,6 +468,9 @@ pub fn start_keyboard_hook(app: AppHandle) {
                 HookWorkerAction::QuickSelectConfirm => {
                     confirm_quick_select_session(&worker_app);
                 }
+                HookWorkerAction::QuickSelectStayOpen => {
+                    activate_overlay_after_quick_select(&worker_app);
+                }
                 HookWorkerAction::QuickSelectCancel => {
                     cancel_quick_select_session(&worker_app, true);
                 }
@@ -537,6 +551,11 @@ pub fn start_keyboard_hook(app: AppHandle) {
             HoldAction::QuickSelectConfirm => {
                 if let Some(tx) = ACTION_TX.get() {
                     let _ = tx.send(HookWorkerAction::QuickSelectConfirm);
+                }
+            }
+            HoldAction::QuickSelectStayOpen => {
+                if let Some(tx) = ACTION_TX.get() {
+                    let _ = tx.send(HookWorkerAction::QuickSelectStayOpen);
                 }
             }
             HoldAction::QuickSelectCancel => {
@@ -659,7 +678,9 @@ pub fn start_keyboard_hook(app: AppHandle) {
                 };
 
                 if !other_ctrl_still_down {
-                    let action = HOLD_MACHINE.with(|m| m.borrow_mut().on_ctrl_up());
+                    let release_to_paste = RELEASE_CTRL_TO_PASTE.load(Ordering::Relaxed);
+                    let action =
+                        HOLD_MACHINE.with(|m| m.borrow_mut().on_ctrl_up(release_to_paste));
                     apply_hold_action(action);
                 }
 
@@ -679,14 +700,26 @@ pub fn start_keyboard_hook(app: AppHandle) {
             }
         } else if vk == VK_RETURN as u32 && is_down {
             DOUBLE_CTRL.with(|d| d.borrow_mut().on_other_key_event());
-            let (swallow, action) = HOLD_MACHINE.with(|m| m.borrow_mut().on_enter_down());
+            let (mut swallow, mut action) =
+                HOLD_MACHINE.with(|m| m.borrow_mut().on_enter_down());
+            // Fallback: if popup stayed open after Ctrl release and Windows kept focus in the
+            // target editor, pressing Enter still confirms & pastes the highlighted clip!
+            if !swallow && is_popup_picker_open() && !is_clipon_foreground() {
+                swallow = true;
+                action = HoldAction::QuickSelectConfirm;
+            }
             apply_hold_action(action);
             if swallow {
                 return 1;
             }
         } else if vk == VK_ESCAPE as u32 && is_down {
             DOUBLE_CTRL.with(|d| d.borrow_mut().on_other_key_event());
-            let (swallow, action) = HOLD_MACHINE.with(|m| m.borrow_mut().on_escape_down());
+            let (mut swallow, mut action) =
+                HOLD_MACHINE.with(|m| m.borrow_mut().on_escape_down());
+            if !swallow && is_popup_picker_open() && !is_clipon_foreground() {
+                swallow = true;
+                action = HoldAction::QuickSelectCancel;
+            }
             apply_hold_action(action);
             if swallow {
                 return 1;
@@ -694,7 +727,12 @@ pub fn start_keyboard_hook(app: AppHandle) {
         } else if (vk == VK_DOWN as u32 || vk == VK_UP as u32) && is_down {
             DOUBLE_CTRL.with(|d| d.borrow_mut().on_other_key_event());
             let delta = if vk == VK_UP as u32 { -1 } else { 1 };
-            let (swallow, action) = HOLD_MACHINE.with(|m| m.borrow_mut().on_arrow_down(delta));
+            let (mut swallow, mut action) =
+                HOLD_MACHINE.with(|m| m.borrow_mut().on_arrow_down(delta));
+            if !swallow && is_popup_picker_open() && !is_clipon_foreground() {
+                swallow = true;
+                action = HoldAction::QuickSelectCycle { delta };
+            }
             apply_hold_action(action);
             if swallow {
                 return 1;
@@ -805,8 +843,16 @@ mod tests {
         assert_eq!(act_tap2, HoldAction::QuickSelectCycle { delta: -1 });
         m.on_v_up();
 
-        // Release Ctrl -> confirms!
-        let confirm_act = m.on_ctrl_up();
+        // Default mode (`release_to_paste = false`): releasing Ctrl keeps overlay open!
+        let mut m_stay = HoldCtrlVMachine::default();
+        m_stay.on_v_down(1000, 240, true, true, false, 999);
+        m_stay.on_timer_fired();
+        m_stay.on_v_up();
+        assert_eq!(m_stay.on_ctrl_up(false), HoldAction::QuickSelectStayOpen);
+        assert_eq!(m_stay.state, HoldCtrlVState::Idle);
+
+        // Optional mode (`release_to_paste = true`): releasing Ctrl confirms!
+        let confirm_act = m.on_ctrl_up(true);
         assert_eq!(confirm_act, HoldAction::QuickSelectConfirm);
         assert_eq!(m.state, HoldCtrlVState::Idle);
     }
@@ -836,7 +882,8 @@ mod tests {
         assert!(swallow);
         assert_eq!(act, HoldAction::QuickSelectCancel);
         assert_eq!(m.state, HoldCtrlVState::Idle);
-        assert_eq!(m.on_ctrl_up(), HoldAction::None);
+        assert_eq!(m.on_ctrl_up(false), HoldAction::None);
+        assert_eq!(m.on_ctrl_up(true), HoldAction::None);
     }
 
     #[test]
@@ -845,7 +892,7 @@ mod tests {
         let (swallow1, _) = m.on_v_down(500, 300, true, true, false, 123);
         assert!(swallow1);
 
-        let ctrl_act = m.on_ctrl_up();
+        let ctrl_act = m.on_ctrl_up(false);
         assert_eq!(ctrl_act, HoldAction::CancelTimerAndReplayPaste);
         assert_eq!(m.state, HoldCtrlVState::SwallowNextVUp);
 

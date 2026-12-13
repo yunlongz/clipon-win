@@ -146,6 +146,14 @@ export const cliponApi = {
     return invoke("cancel_quick_select");
   },
 
+  setPreventBlurHide(prevent: boolean): Promise<void> {
+    return invoke("set_prevent_blur_hide", { prevent });
+  },
+
+  syncPickerIndex(index: number): Promise<void> {
+    return invoke("sync_picker_index", { index });
+  },
+
   openUrlInBrowser(url: string): Promise<void> {
     return invoke("open_url_in_browser", { url });
   },
