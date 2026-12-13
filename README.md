@@ -1,6 +1,8 @@
 # clipon. for Windows
 
-对标 **LAN-SOLO (`lan-solo.com`)** 旗下原生剪贴板效率工具 **`clipon.`** 打造的 Windows 10/11 原生桌面应用。基于 **Tauri 2 + Rust + React 19 + TypeScript** 构建，遵循 **本地优先（Local-First）、零遥测（Zero Telemetry）、落盘全加密（DPAPI + AES-256-GCM）、全键盘极速流** 的设计哲学。
+对标 **LAN-SOLO (`lan-solo.com`)** 旗下原生剪贴板效率工具 **`clipon.`** 打造的 Windows 10/11 原生桌面应用。基于 **Tauri 2 + Rust + React 19 + TypeScript** 构建，遵循 **本地优先（Local-First）、零遥测（Zero Telemetry）、落盘全加密（DPAPI + AES-256-GCM）、全键盘与单击极速流** 的设计哲学。
+
+> 📖 **新手与进阶必读**：[**点击查看《clipon. for Windows 完整使用说明书》(docs/USER_GUIDE.md)**](./docs/USER_GUIDE.md) · [系统架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
 
 ---
 
