@@ -89,9 +89,9 @@ cargo test --lib
 cargo build --release --features tauri/custom-protocol
 ```
 
-编译产物位于：
-- **单文件便携可执行程序**：`src-tauri/target/release/clipon-win.exe`（可直接从 GitHub Releases 下载预编译 `clipon.exe`）
-- **NSIS 安装包**（通过 `npm run tauri build` 生成）：`src-tauri/target/release/bundle/nsis/`
+编译产物与 GitHub Releases 下载选择：
+- **单文件智能兼容版 (`clipon.exe`, ~11 MB)**：自动复用系统 WebView2 或本机 Microsoft Edge (`EdgeCore`) 内核，完美兼容未注册当前账户 WebView2 注册表项的企业内网云桌面（VDI）。
+- **内网零依赖离线全内置版 (`clipon-win-x64-offline-portable.zip`)**：自带 `WebView2Runtime/` 固定内核目录，适用于连 Edge 浏览器都未安装且断网的纯内网机器 / Win10 LTSC，解压即用。
 
 ---
 

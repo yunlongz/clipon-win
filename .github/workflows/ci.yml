@@ -43,12 +43,41 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release --features tauri/custom-protocol
 
-      - name: Stage Release Assets
+      - name: Stage Lite & Full Offline Release Assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item -Force src-tauri/target/release/clipon-win.exe dist-release/clipon.exe
           Copy-Item -Force docs/USER_GUIDE.md dist-release/USER_GUIDE.md
+
+          # On tag releases, also package a 100% self-contained offline zip bundling WebView2Runtime
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $wvCandidates = @()
+            foreach ($base in @(
+              "C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
+              "C:\Program Files\Microsoft\EdgeWebView\Application",
+              "C:\Program Files (x86)\Microsoft\EdgeCore",
+              "C:\Program Files\Microsoft\EdgeCore"
+            )) {
+              if (Test-Path $base) {
+                $wvCandidates += Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
+                  Where-Object {
+                    (Test-Path (Join-Path $_.FullName "msedgewebview2.exe")) -and
+                    (Test-Path (Join-Path $_.FullName "msedge.dll"))
+                  }
+              }
+            }
+            $picked = $wvCandidates | Sort-Object Name -Descending | Select-Object -First 1
+            if ($picked) {
+              Write-Host "Bundling Fixed WebView2 Runtime from: $($picked.FullName)"
+              $stageDir = "offline-stage\clipon-win-offline"
+              New-Item -ItemType Directory -Force -Path "$stageDir\WebView2Runtime" | Out-Null
+              Copy-Item -Force dist-release/clipon.exe "$stageDir\clipon.exe"
+              Copy-Item -Force dist-release/USER_GUIDE.md "$stageDir\使用说明书.md"
+              robocopy $picked.FullName "$stageDir\WebView2Runtime" /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+              & 7z a -tzip -mx=5 dist-release/clipon-win-x64-offline-portable.zip ".\offline-stage\clipon-win-offline\*"
+            }
+          }
 
       - name: Upload Portable Executable Artifact
         uses: actions/upload-artifact@v4
@@ -64,4 +93,5 @@ jobs:
         with:
           files: |
             dist-release/clipon.exe
+            dist-release/clipon-win-x64-offline-portable.zip
             dist-release/USER_GUIDE.md

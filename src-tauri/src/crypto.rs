@@ -21,35 +21,40 @@ pub struct CryptoVault {
 
 impl CryptoVault {
     /// Loads or creates a 256-bit master key protected at rest by Windows DPAPI (`CryptProtectData`).
+    /// On pooled VDI cloud desktops where a roaming `vault.dpapi` cannot be unprotected on a newly
+    /// provisioned VM node, backs up `vault.dpapi.bak` and initializes a fresh DPAPI key gracefully.
     pub fn load_or_init(key_file: &Path) -> Result<Self, String> {
         if key_file.exists() {
-            let raw = fs::read(key_file)
-                .map_err(|e| format!("Failed to read vault key file: {e}"))?;
-            let (key_bytes, mode) = unprotect_master_key(&raw)?;
-            let mut key = [0u8; KEY_LEN];
-            if key_bytes.len() != KEY_LEN {
-                return Err("Invalid vault master key length".to_string());
+            if let Ok(raw) = fs::read(key_file) {
+                if let Ok((key_bytes, mode)) = unprotect_master_key(&raw) {
+                    if key_bytes.len() == KEY_LEN {
+                        let mut key = [0u8; KEY_LEN];
+                        key.copy_from_slice(&key_bytes);
+                        return Ok(Self {
+                            key,
+                            key_protection_mode: mode,
+                        });
+                    }
+                }
             }
-            key.copy_from_slice(&key_bytes);
-            Ok(Self {
-                key,
-                key_protection_mode: mode,
-            })
-        } else {
-            if let Some(parent) = key_file.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create vault directory: {e}"))?;
-            }
-            let mut key = [0u8; KEY_LEN];
-            rand::thread_rng().fill_bytes(&mut key);
-            let (protected, mode) = protect_master_key(&key)?;
-            fs::write(key_file, protected)
-                .map_err(|e| format!("Failed to persist protected vault key: {e}"))?;
-            Ok(Self {
-                key,
-                key_protection_mode: mode,
-            })
+            // Rotate unreadable/migrated DPAPI blob so pooled VDI desktops recover automatically
+            let backup = key_file.with_extension("dpapi.bak");
+            let _ = fs::rename(key_file, backup);
         }
+
+        if let Some(parent) = key_file.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create vault directory: {e}"))?;
+        }
+        let mut key = [0u8; KEY_LEN];
+        rand::thread_rng().fill_bytes(&mut key);
+        let (protected, mode) = protect_master_key(&key)?;
+        fs::write(key_file, protected)
+            .map_err(|e| format!("Failed to persist protected vault key: {e}"))?;
+        Ok(Self {
+            key,
+            key_protection_mode: mode,
+        })
     }
 
     #[cfg(test)]

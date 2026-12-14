@@ -34,10 +34,11 @@ impl AppDatabase {
         let db_path = app_data_dir.join("clipon.sqlite3");
         let conn =
             Connection::open(&db_path).map_err(|e| format!("Failed to open SQLite DB: {e}"))?;
+        // Best-effort WAL mode: succeeds on local disks, and gracefully falls back to default
+        // DELETE journal mode if `%APPDATA%` is redirected to an enterprise VDI SMB network share.
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS clips (
+            "CREATE TABLE IF NOT EXISTS clips (
                  id TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
                  content_enc TEXT NOT NULL,

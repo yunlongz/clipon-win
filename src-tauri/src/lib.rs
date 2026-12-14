@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod clipboard_win;
 pub mod commands;
+pub mod compat_win;
 pub mod crypto;
 pub mod db;
 pub mod keyboard_hook;
@@ -497,7 +498,13 @@ fn spawn_clipboard_monitor(app: AppHandle, capture_on_startup: bool) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    // 1. Pre-flight WebView2 & Enterprise VDI / EdgeCore compatibility discovery BEFORE Tauri starts!
+    if compat_win::prepare_webview2_runtime().is_err() && !compat_win::prompt_and_try_install_webview2()
+    {
+        return;
+    }
+
+    let run_res = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_overlay_window(app);
         }))
@@ -507,15 +514,23 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("com.lansolo.clipon.win"));
+            let preferred_data_dir = app.path().app_data_dir().ok();
+            let app_data_dir = compat_win::resolve_writable_data_dir(preferred_data_dir);
 
-            let db = Arc::new(
-                AppDatabase::open(&app_data_dir)
-                    .expect("Failed to initialize encrypted Clipon SQLite database"),
-            );
+            let db = match AppDatabase::open(&app_data_dir) {
+                Ok(d) => Arc::new(d),
+                Err(err) => {
+                    compat_win::show_win32_message_box(
+                        "clipon. — 本地加密数据库初始化失败",
+                        &format!(
+                            "无法初始化加密数据目录 ({}):\n{err}\n\n请检查磁盘空间或安全软件文件夹写入权限。",
+                            app_data_dir.display()
+                        ),
+                        0x0000_0010 | 0x0004_0000, // MB_ICONERROR | MB_TOPMOST
+                    );
+                    return Err(err.into());
+                }
+            };
             let settings = db.get_settings();
 
             // Cache main window HWND once on the main thread so background threads & WH_KEYBOARD_LL
@@ -624,8 +639,17 @@ pub fn run() {
             commands::open_url_in_browser,
             commands::create_manual_clip,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running clipon. application");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = run_res {
+        compat_win::show_win32_message_box(
+            "clipon. — 启动异常诊断",
+            &format!(
+                "clipon. 启动时遇到运行环境错误：\n{err}\n\n提示：若处于云桌面或虚拟显卡环境，可尝试附带参数运行：\nclipon.exe --disable-gpu"
+            ),
+            0x0000_0010 | 0x0004_0000, // MB_ICONERROR | MB_TOPMOST
+        );
+    }
 }
 
 pub fn run_production_self_test() -> Result<String, String> {
