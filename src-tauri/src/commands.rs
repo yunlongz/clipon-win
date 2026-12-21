@@ -305,8 +305,8 @@ pub fn execute_pop_and_paste_stack(
             restore_focus_and_send_paste(target);
         });
     } else {
-        let settings = state.db.get_settings();
-        hide_window_and_trigger_paste(app, state, settings.auto_paste_on_select);
+        let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
+        hide_window_and_trigger_paste(app, state, auto_paste);
     }
 
     Ok(Some(entry.preview))
@@ -337,8 +337,8 @@ pub fn merge_and_paste_stack(
 
     with_self_clipboard_write(&state, || write_text_to_clipboard(&merged, None))?;
 
-    let settings = state.db.get_settings();
-    hide_window_and_trigger_paste(&app, &state, settings.auto_paste_on_select);
+    let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
+    hide_window_and_trigger_paste(&app, &state, auto_paste);
     Ok(merged)
 }
 
@@ -376,16 +376,20 @@ pub fn paste_snippet(
         .increment_snippet_use(&id)?
         .ok_or_else(|| "未找到该常用片段".to_string())?;
 
-    let current_clip_text = arboard::Clipboard::new()
-        .ok()
-        .and_then(|mut c| c.get_text().ok())
-        .unwrap_or_default();
+    let current_clip_text = if snip.content.contains("{{clipboard}}") {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut c| c.get_text().ok())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let rendered = render_snippet_template(&snip.content, &current_clip_text);
 
     with_self_clipboard_write(&state, || write_text_to_clipboard(&rendered, None))?;
 
-    let settings = state.db.get_settings();
-    hide_window_and_trigger_paste(&app, &state, settings.auto_paste_on_select);
+    let auto_paste = state.auto_paste_on_select.load(Ordering::Relaxed);
+    hide_window_and_trigger_paste(&app, &state, auto_paste);
     Ok(rendered)
 }
 
@@ -452,6 +456,9 @@ pub fn run_e2ee_sync(
     passphrase: String,
 ) -> Result<SyncResult, String> {
     let res = sync_pinned_and_snippets(&state.db, &folder_path, &passphrase)?;
+    let updated_settings = state.db.get_settings();
+    let _ = app.emit("settings-updated", &updated_settings);
+    let _ = app.emit("snippets-updated", ());
     let _ = app.emit("clips-updated", ());
     Ok(res)
 }

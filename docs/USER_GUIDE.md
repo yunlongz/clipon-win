@@ -1,6 +1,6 @@
 # clipon. for Windows — 完整使用说明书
 
-> **版本**：v1.2.0  
+> **版本**：v1.2.1  
 > **适用系统**：Windows 10 / Windows 11 / 企业内网云桌面 (VDI) (64-bit)  
 > **核心理念**：本地优先（Local-First）· 零遥测（Zero Telemetry）· 落盘全加密（DPAPI + AES-256-GCM）· 键鼠混合极速流
 
@@ -30,7 +30,7 @@
   - 同时自动将渲染缓存与加密库挂载到有写入权限的用户目录，并兼容池化云桌面（Pooled VDI）节点漂移后的 DPAPI 密钥自动恢复。
 - **内网零依赖离线全内置版（`clipon-win-x64-offline-portable.zip`）**：
   - 专为**彻底卸载了 Edge 浏览器且完全断网的纯内网裸机 / Win10 LTSC** 准备。包内自带 `WebView2Runtime/` 独立渲染内核目录，解压后直接双击里面的 `clipon.exe` 即可 100% 离线运行。
-- **静默后台启动参数**：支持 `clipon.exe --minimized` 静默后台启动；若云桌面虚拟显卡驱动异常，支持 `clipon.exe --disable-gpu` 软渲染兼容模式。
+- **静默后台启动与诊断参数**：支持 `clipon.exe --minimized` 静默后台启动；若云桌面虚拟显卡驱动异常，支持 `clipon.exe --disable-gpu` 软渲染兼容模式；在终端运行 `clipon.exe --diag-webview2` 可输出本机 WebView2 / EdgeCore 探测诊断报告。
 - **单实例保护**：重复双击 `clipon.exe` 不会启动多个后台进程，而是自动唤醒当前已运行的 `clipon.` 面板。
 - **关闭按钮行为**：点击面板右上角的 `×` 或按 `Esc`，窗口会**隐藏至右下角系统托盘**继续后台监听剪贴板，不会退出程序。
 

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   BookMarked,
   Check,
@@ -10,7 +11,7 @@ import {
   Variable,
 } from "lucide-react";
 import type { SnippetItem } from "../types/clipon";
-import { cliponApi } from "../lib/api";
+import { cliponApi, isTauriRuntime } from "../lib/api";
 import { previewSnippetVariables } from "../lib/formatters";
 
 interface SnippetsViewProps {
@@ -30,20 +31,38 @@ export const SnippetsView: React.FC<SnippetsViewProps> = ({ onNotify }) => {
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingSnippet, setEditingSnippet] = useState<SnippetItem | null>(null);
+  const reqIdRef = useRef(0);
+  const searchRef = useRef("");
 
-  const loadSnippets = async (q?: string) => {
+  useEffect(() => {
+    searchRef.current = search;
+  }, [search]);
+
+  const loadSnippets = useCallback(async (q?: string) => {
+    const reqId = ++reqIdRef.current;
     const list = await cliponApi.getSnippets(q);
+    if (reqId !== reqIdRef.current) return;
     setSnippets(list);
-    if (list.length > 0 && (!selectedId || !list.some((s) => s.id === selectedId))) {
-      setSelectedId(list[0].id);
-    } else if (list.length === 0) {
-      setSelectedId(null);
-    }
-  };
+    setSelectedId((prev) => {
+      if (list.length === 0) return null;
+      if (prev && list.some((s) => s.id === prev)) return prev;
+      return list[0].id;
+    });
+  }, []);
 
   useEffect(() => {
     loadSnippets(search);
-  }, [search]);
+  }, [search, loadSnippets]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const p = listen("snippets-updated", () => {
+      loadSnippets(searchRef.current);
+    });
+    return () => {
+      p.then((fn) => fn());
+    };
+  }, [loadSnippets]);
 
   const activeSnippet = snippets.find((s) => s.id === selectedId) || null;
 

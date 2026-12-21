@@ -55,23 +55,58 @@ pub fn classify_text(text: &str) -> Classification {
 }
 
 pub fn make_preview(text: &str, max_chars: usize) -> String {
-    let collapsed: String = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ↵ ");
-    let base = if collapsed.is_empty() {
-        text.trim().to_string()
-    } else {
-        collapsed
-    };
-    if base.chars().count() <= max_chars {
-        base
-    } else {
-        let truncated: String = base.chars().take(max_chars).collect();
-        format!("{truncated}…")
+    if max_chars == 0 {
+        return String::new();
     }
+    let mut out = String::with_capacity(max_chars.min(256));
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    let mut first_line = true;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !first_line {
+            if char_count + 3 > max_chars {
+                truncated = true;
+                break;
+            }
+            out.push_str(" ↵ ");
+            char_count += 3;
+        }
+        first_line = false;
+
+        for ch in line.chars() {
+            if char_count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        let trimmed = text.trim();
+        let mut iter = trimmed.chars();
+        for ch in iter.by_ref().take(max_chars) {
+            out.push(ch);
+        }
+        if iter.next().is_some() {
+            out.push('…');
+        }
+        return out;
+    }
+
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 fn parse_url_domain(s: &str) -> Option<String> {
@@ -168,6 +203,9 @@ pub fn parse_color(input: &str) -> Option<ColorFormats> {
             .get(4)
             .and_then(|m| m.as_str().parse::<f32>().ok())
             .unwrap_or(1.0);
+        if !(0.0..=1.0).contains(&a) {
+            return None;
+        }
         let (r, g, b) = hsl_to_rgb(h as f32, s as f32 / 100.0, l as f32 / 100.0);
         return Some(build_color_formats(r, g, b, a));
     }
@@ -272,84 +310,115 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
     )
 }
 
+fn prefix_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
 fn detect_code_language(trimmed: &str) -> Option<&'static str> {
     if trimmed.len() < 12 {
         return None;
     }
 
-    // JSON object / array check
-    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    // JSON object / array check using zero-DOM IgnoredAny parser (bounded to 512 KB)
+    if trimmed.len() <= 512 * 1024
+        && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
     {
         return Some("json");
     }
 
+    // Cap heuristic scanning to the first 8 KB so 500 KB+ logs classify in microseconds
+    let sample = prefix_slice(trimmed, 8192);
+
     // HTML / XML
-    if (trimmed.starts_with("<!DOCTYPE html")
-        || trimmed.starts_with("<html")
-        || (trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.contains("</")))
-        && trimmed.contains('>')
+    if (sample.starts_with("<!DOCTYPE html")
+        || sample.starts_with("<html")
+        || (sample.starts_with('<') && trimmed.ends_with('>') && sample.contains("</")))
+        && sample.contains('>')
     {
         return Some("html");
     }
 
-    let upper = trimmed.to_uppercase();
-    // SQL
-    if (upper.starts_with("SELECT ") && upper.contains(" FROM "))
-        || upper.starts_with("INSERT INTO ")
-        || upper.starts_with("UPDATE ") && upper.contains(" SET ")
-        || upper.starts_with("CREATE TABLE ")
-        || upper.starts_with("ALTER TABLE ")
+    // SQL: zero-allocation ASCII-case-insensitive verb prefix check first, then inspect full 8 KB sample
+    // so multi-column SELECT ... FROM or UPDATE ... SET queries over 512 bytes still classify accurately!
+    let starts_sql_verb = |prefix: &str| -> bool {
+        sample.len() >= prefix.len()
+            && sample.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    if starts_sql_verb("INSERT INTO ")
+        || starts_sql_verb("CREATE TABLE ")
+        || starts_sql_verb("ALTER TABLE ")
     {
         return Some("sql");
     }
+    if starts_sql_verb("SELECT ") {
+        let upper = sample.to_ascii_uppercase();
+        if upper.contains(" FROM ") || upper.contains("\nFROM ") || upper.contains("\tFROM ") {
+            return Some("sql");
+        }
+    }
+    if starts_sql_verb("UPDATE ") {
+        let upper = sample.to_ascii_uppercase();
+        if upper.contains(" SET ") || upper.contains("\nSET ") || upper.contains("\tSET ") {
+            return Some("sql");
+        }
+    }
 
     // Rust
-    if (trimmed.contains("fn ") && trimmed.contains("->") && trimmed.contains('{'))
-        || trimmed.contains("pub struct ")
-        || trimmed.contains("impl ") && trimmed.contains("fn ")
-        || trimmed.contains("use std::")
-        || trimmed.contains("let mut ")
+    if (sample.contains("fn ") && sample.contains("->") && sample.contains('{'))
+        || sample.contains("pub struct ")
+        || (sample.contains("impl ") && sample.contains("fn "))
+        || sample.contains("use std::")
+        || sample.contains("let mut ")
     {
         return Some("rust");
     }
 
     // Python
-    if (trimmed.contains("def ") && trimmed.contains("):\n"))
-        || (trimmed.starts_with("import ") && trimmed.contains("\nfrom "))
-        || trimmed.contains("if __name__ ==")
+    if (sample.contains("def ") && sample.contains("):\n"))
+        || (sample.starts_with("import ") && sample.contains("\nfrom "))
+        || sample.contains("if __name__ ==")
     {
         return Some("python");
     }
 
     // TypeScript / JavaScript
-    if trimmed.contains("export function ")
-        || trimmed.contains("export const ")
-        || trimmed.contains("interface ") && trimmed.contains('{') && trimmed.contains(':')
-        || (trimmed.contains("const ") && trimmed.contains("=>") && trimmed.contains('{'))
-        || trimmed.contains("import {") && trimmed.contains("} from ")
+    if sample.contains("export function ")
+        || sample.contains("export const ")
+        || (sample.contains("interface ") && sample.contains('{') && sample.contains(':'))
+        || (sample.contains("const ") && sample.contains("=>") && sample.contains('{'))
+        || (sample.contains("import {") && sample.contains("} from "))
     {
         return Some("typescript");
     }
 
     // Shell / PowerShell
-    if trimmed.starts_with("#!/bin/")
-        || trimmed.starts_with("Get-ChildItem")
-        || trimmed.starts_with("Invoke-WebRequest")
-        || (trimmed.contains("sudo ") && trimmed.contains(" && "))
+    if sample.starts_with("#!/bin/")
+        || sample.starts_with("Get-ChildItem")
+        || sample.starts_with("Invoke-WebRequest")
+        || (sample.contains("sudo ") && sample.contains(" && "))
     {
         return Some("shell");
     }
 
     // CSS
-    if !trimmed.contains('\n') {
+    if !sample.contains('\n') {
         return None;
     }
-    if (trimmed.contains("display:") || trimmed.contains("background-color:") || trimmed.contains("padding:"))
-        && trimmed.contains('{')
-        && trimmed.contains('}')
-        && trimmed.contains(';')
+    if (sample.contains("display:")
+        || sample.contains("background-color:")
+        || sample.contains("padding:"))
+        && sample.contains('{')
+        && sample.contains('}')
+        && sample.contains(';')
     {
         return Some("css");
     }
@@ -374,6 +443,10 @@ mod tests {
         let c2 = classify_text("rgb(30, 144, 255)");
         assert_eq!(c2.kind, ClipKind::Color);
         assert_eq!(c2.color_info.unwrap().hex, "#1E90FF");
+
+        // Out-of-bounds alpha must be rejected for HSLA just like RGBA
+        assert!(parse_color("hsla(20, 73%, 55%, 1.5)").is_none());
+        assert!(parse_color("hsla(20, 73%, 55%, 0.5)").is_some());
     }
 
     #[test]
@@ -400,5 +473,16 @@ mod tests {
         let sql = classify_text("SELECT id, content FROM clips WHERE is_pinned = 1;");
         assert_eq!(sql.kind, ClipKind::Code);
         assert_eq!(sql.code_language.as_deref(), Some("sql"));
+
+        // Wide multi-column SELECT (> 512 bytes before FROM) must still classify as SQL
+        let wide_cols = (0..40)
+            .map(|i| format!("column_name_with_descriptor_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let wide_sql = format!("SELECT {wide_cols} FROM enterprise_audit_events WHERE id = 1;");
+        assert!(wide_sql.len() > 600);
+        let wide_cls = classify_text(&wide_sql);
+        assert_eq!(wide_cls.kind, ClipKind::Code);
+        assert_eq!(wide_cls.code_language.as_deref(), Some("sql"));
     }
 }

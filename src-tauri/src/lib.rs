@@ -411,6 +411,72 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn process_clipboard_update(app: &AppHandle, last_seq: &mut u32) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    // Pause sequence inspection while Clipon itself is mid-write to the clipboard
+    if state.writing_self_clipboard.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let cur_seq = get_clipboard_sequence();
+    if cur_seq == *last_seq {
+        return;
+    }
+    *last_seq = cur_seq;
+
+    // Exact sequence-number skip for Clipon's own clipboard writes (no blind cooldown window!)
+    if cur_seq != 0 && cur_seq == state.ignore_clipboard_seq.load(Ordering::SeqCst) {
+        state.ignore_clipboard_seq.store(0, Ordering::SeqCst);
+        return;
+    }
+
+    if !state.monitoring_enabled.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let honor_privacy = state.honor_privacy_flags.load(Ordering::SeqCst);
+    let Some(raw_capture) = capture_current_clipboard_with_retry(honor_privacy) else {
+        return;
+    };
+
+    if let Ok(Some(saved_clip)) = state.db.ingest_capture(raw_capture) {
+        // If Paste Stack Collect Mode is active, auto-enqueue!
+        let maybe_stack = state.stack.lock().ok().and_then(|mut g| {
+            if g.is_collect_mode() {
+                Some(g.push_clip(&saved_clip))
+            } else {
+                None
+            }
+        });
+        if let Some(st) = maybe_stack {
+            let _ = app.emit("stack-updated", &st);
+        }
+        let _ = app.emit("clips-updated", ());
+    }
+}
+
+fn track_foreground_and_blur(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let fg = get_foreground_hwnd();
+    let main_hwnd = main_window_hwnd();
+    if fg != 0 && fg == main_hwnd {
+        OVERLAY_HAD_FOREGROUND.store(true, Ordering::Relaxed);
+    } else if fg != 0 && fg != main_hwnd {
+        state.last_target_hwnd.store(fg, Ordering::SeqCst);
+        if OVERLAY_HAD_FOREGROUND.load(Ordering::Relaxed)
+            && !PREVENT_BLUR_AUTO_HIDE.load(Ordering::Relaxed)
+            && !state.writing_self_clipboard.load(Ordering::Relaxed)
+        {
+            hide_main_window(app);
+        }
+    }
+}
+
 fn spawn_clipboard_monitor(app: AppHandle, capture_on_startup: bool) {
     thread::spawn(move || {
         let mut last_seq = get_clipboard_sequence();
@@ -428,70 +494,94 @@ fn spawn_clipboard_monitor(app: AppHandle, capture_on_startup: bool) {
             }
         }
 
+        // Event-driven Win32 WM_CLIPBOARDUPDATE listener (< 1ms capture latency!) paired with
+        // a 120ms WM_TIMER for foreground tracking and RDP clipboard-chain dropout resilience.
+        #[cfg(windows)]
+        {
+            use std::mem::zeroed;
+            use std::ptr::null_mut;
+            use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+            use windows_sys::Win32::System::DataExchange::{
+                AddClipboardFormatListener, RemoveClipboardFormatListener,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                KillTimer, PostMessageW, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE,
+                MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_TIMER, WNDCLASSW,
+            };
+
+            const WM_CLIPON_UPDATE: u32 = WM_APP + 1;
+
+            unsafe extern "system" fn clip_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                if msg == WM_CLIPBOARDUPDATE {
+                    PostMessageW(hwnd, WM_CLIPON_UPDATE, 0, 0);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            let class_name: Vec<u16> = "CliponClipboardMonitorWnd\0".encode_utf16().collect();
+            unsafe {
+                let mut wc: WNDCLASSW = zeroed();
+                wc.lpfnWndProc = Some(clip_wnd_proc);
+                wc.lpszClassName = class_name.as_ptr();
+                let _ = RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                );
+                if !hwnd.is_null() {
+                    let listening = AddClipboardFormatListener(hwnd) != 0;
+                    let timer_id = SetTimer(hwnd, 1, 120, None);
+                    let mut msg: MSG = zeroed();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        match msg.message {
+                            WM_CLIPON_UPDATE => {
+                                process_clipboard_update(&app, &mut last_seq);
+                            }
+                            WM_TIMER => {
+                                track_foreground_and_blur(&app);
+                                process_clipboard_update(&app, &mut last_seq);
+                            }
+                            _ => {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    }
+                    if timer_id != 0 {
+                        KillTimer(hwnd, timer_id);
+                    }
+                    if listening {
+                        RemoveClipboardFormatListener(hwnd);
+                    }
+                    DestroyWindow(hwnd);
+                    return;
+                }
+            }
+        }
+
+        // Portable fallback loop if message-only window creation is unavailable
         loop {
             thread::sleep(Duration::from_millis(100));
-
-            let Some(state) = app.try_state::<AppState>() else {
-                continue;
-            };
-
-            // Passively track the active non-Clipon window HWND for seamless focus restoration.
-            // Only auto-hide on focus loss AFTER Clipon actually held foreground at least once
-            // (so Windows ForegroundLockTimeout never causes premature auto-close!).
-            let fg = get_foreground_hwnd();
-            let main_hwnd = main_window_hwnd();
-            if fg != 0 && fg == main_hwnd {
-                OVERLAY_HAD_FOREGROUND.store(true, Ordering::Relaxed);
-            } else if fg != 0 && fg != main_hwnd {
-                state.last_target_hwnd.store(fg, Ordering::SeqCst);
-                if OVERLAY_HAD_FOREGROUND.load(Ordering::Relaxed)
-                    && !PREVENT_BLUR_AUTO_HIDE.load(Ordering::Relaxed)
-                    && !state.writing_self_clipboard.load(Ordering::Relaxed)
-                {
-                    hide_main_window(&app);
-                }
-            }
-
-            // Pause sequence inspection while Clipon itself is mid-write to the clipboard
-            if state.writing_self_clipboard.load(Ordering::SeqCst) {
-                continue;
-            }
-
-            let cur_seq = get_clipboard_sequence();
-            if cur_seq == last_seq {
-                continue;
-            }
-            last_seq = cur_seq;
-
-            // Exact sequence-number skip for Clipon's own clipboard writes (no blind cooldown window!)
-            if cur_seq != 0 && cur_seq == state.ignore_clipboard_seq.load(Ordering::SeqCst) {
-                state.ignore_clipboard_seq.store(0, Ordering::SeqCst);
-                continue;
-            }
-
-            if !state.monitoring_enabled.load(Ordering::SeqCst) {
-                continue;
-            }
-
-            let honor_privacy = state.honor_privacy_flags.load(Ordering::SeqCst);
-            let Some(raw_capture) = capture_current_clipboard_with_retry(honor_privacy) else {
-                continue;
-            };
-
-            if let Ok(Some(saved_clip)) = state.db.ingest_capture(raw_capture) {
-                // If Paste Stack Collect Mode is active, auto-enqueue!
-                let maybe_stack = state.stack.lock().ok().and_then(|mut g| {
-                    if g.is_collect_mode() {
-                        Some(g.push_clip(&saved_clip))
-                    } else {
-                        None
-                    }
-                });
-                if let Some(st) = maybe_stack {
-                    let _ = app.emit("stack-updated", &st);
-                }
-                let _ = app.emit("clips-updated", ());
-            }
+            track_foreground_and_blur(&app);
+            process_clipboard_update(&app, &mut last_seq);
         }
     });
 }
@@ -499,9 +589,10 @@ fn spawn_clipboard_monitor(app: AppHandle, capture_on_startup: bool) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 1. Pre-flight WebView2 & Enterprise VDI / EdgeCore compatibility discovery BEFORE Tauri starts!
-    if compat_win::prepare_webview2_runtime().is_err() && !compat_win::prompt_and_try_install_webview2()
-    {
-        return;
+    if let Err(diag_err) = compat_win::prepare_webview2_runtime() {
+        if !compat_win::prompt_and_try_install_webview2(&diag_err) {
+            return;
+        }
     }
 
     let run_res = tauri::Builder::default()

@@ -141,11 +141,6 @@ export const SettingsRulesView: React.FC<SettingsRulesViewProps> = ({
     try {
       const res = await cliponApi.runE2eeSync(syncFolder.trim(), syncPassphrase);
       setLastSyncResult(res);
-      await onSettingsChange({
-        ...settings,
-        syncFolderPath: syncFolder.trim(),
-        lastSyncedAt: res.syncedAt,
-      });
       await refreshData();
       onNotify(
         `端到端加密同步成功：共 ${res.syncedPinnedCount} 条固定项、${res.syncedSnippetsCount} 条片段`

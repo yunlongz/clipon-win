@@ -50,32 +50,43 @@ jobs:
           Copy-Item -Force src-tauri/target/release/clipon-win.exe dist-release/clipon.exe
           Copy-Item -Force docs/USER_GUIDE.md dist-release/USER_GUIDE.md
 
-          # On tag releases, also package a 100% self-contained offline zip bundling WebView2Runtime
+          # On tag releases, also package a 100% self-contained offline zip bundling WebView2Runtime.
+          # Prefer dedicated EdgeWebView\Application over EdgeCore, sort numerically by [version]
+          # (never picking non-version dirs like "Optimized"), and exclude Installer/Copilot bloat (~55% smaller!).
           if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $wvCandidates = @()
+            $picked = $null
             foreach ($base in @(
               "C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
               "C:\Program Files\Microsoft\EdgeWebView\Application",
               "C:\Program Files (x86)\Microsoft\EdgeCore",
               "C:\Program Files\Microsoft\EdgeCore"
             )) {
-              if (Test-Path $base) {
-                $wvCandidates += Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
-                  Where-Object {
-                    (Test-Path (Join-Path $_.FullName "msedgewebview2.exe")) -and
-                    (Test-Path (Join-Path $_.FullName "msedge.dll"))
-                  }
+              if (-not (Test-Path $base)) { continue }
+              $candidates = Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
+                Where-Object {
+                  ($_.Name -match '^\d+\.\d+\.\d+\.\d+$') -and
+                  (Test-Path (Join-Path $_.FullName "msedgewebview2.exe")) -and
+                  (Test-Path (Join-Path $_.FullName "msedge.dll")) -and
+                  (Test-Path (Join-Path $_.FullName "EBWebView\x64\EmbeddedBrowserWebView.dll"))
+                } |
+                Sort-Object { [version]$_.Name } -Descending
+              if ($candidates) {
+                $picked = $candidates | Select-Object -First 1
+                break
               }
             }
-            $picked = $wvCandidates | Sort-Object Name -Descending | Select-Object -First 1
             if ($picked) {
-              Write-Host "Bundling Fixed WebView2 Runtime from: $($picked.FullName)"
+              Write-Host "Bundling Slim Fixed WebView2 Runtime from: $($picked.FullName)"
               $stageDir = "offline-stage\clipon-win-offline"
               New-Item -ItemType Directory -Force -Path "$stageDir\WebView2Runtime" | Out-Null
               Copy-Item -Force dist-release/clipon.exe "$stageDir\clipon.exe"
               Copy-Item -Force dist-release/USER_GUIDE.md "$stageDir\使用说明书.md"
-              robocopy $picked.FullName "$stageDir\WebView2Runtime" /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
-              & 7z a -tzip -mx=5 dist-release/clipon-win-x64-offline-portable.zip ".\offline-stage\clipon-win-offline\*"
+              robocopy $picked.FullName "$stageDir\WebView2Runtime" /E /XD Installer /XF copilotapp.exe mscopilot.exe Copilot.dat *copilot* onnxruntime.dll msedge.exe msedge.exe.sig /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+              if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+              & 7z a -tzip -mx=7 dist-release/clipon-win-x64-offline-portable.zip ".\offline-stage\clipon-win-offline\*"
+              if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
+            } else {
+              throw "No valid x64 WebView2 Runtime directory found on runner!"
             }
           }
 

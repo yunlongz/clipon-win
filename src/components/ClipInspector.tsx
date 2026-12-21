@@ -38,7 +38,31 @@ interface ClipInspectorProps {
   onNotify: (msg: string) => void;
 }
 
-export const ClipInspector: React.FC<ClipInspectorProps> = ({
+const MAX_SYNTAX_HIGHLIGHT_LINES = 350;
+const MAX_IMAGE_CACHE_ENTRIES = 16;
+const fullImageCache = new Map<string, string>();
+
+function getCachedFullImage(id: string): string | undefined {
+  const hit = fullImageCache.get(id);
+  if (hit !== undefined) {
+    // Refresh LRU recency
+    fullImageCache.delete(id);
+    fullImageCache.set(id, hit);
+  }
+  return hit;
+}
+
+function setCachedFullImage(id: string, url: string) {
+  if (fullImageCache.has(id)) {
+    fullImageCache.delete(id);
+  } else if (fullImageCache.size >= MAX_IMAGE_CACHE_ENTRIES) {
+    const oldest = fullImageCache.keys().next().value;
+    if (oldest !== undefined) fullImageCache.delete(oldest);
+  }
+  fullImageCache.set(id, url);
+}
+
+const ClipInspectorInner: React.FC<ClipInspectorProps> = ({
   clip,
   onPaste,
   onCopyOnly,
@@ -52,30 +76,82 @@ export const ClipInspector: React.FC<ClipInspectorProps> = ({
   const [isEditing, setIsEditing] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [copiedFeedback, setCopiedFeedback] = useState<string | null>(null);
+  const [expandAllCode, setExpandAllCode] = useState(false);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setIsEditing(false);
-    setFullImageUrl(null);
-    if (!clip) return;
+    setExpandAllCode(false);
+    if (!clip) {
+      setFullImageUrl(null);
+      return;
+    }
     setDraftText(clip.content);
 
     if (clip.kind === "image") {
+      const cached = getCachedFullImage(clip.id);
+      if (cached) {
+        setFullImageUrl(cached);
+        return;
+      }
+      setFullImageUrl(null);
       let cancelled = false;
-      cliponApi
-        .getClipFullImage(clip.id)
-        .then((dataUrl) => {
-          if (!cancelled) setFullImageUrl(dataUrl);
-        })
-        .catch(() => {
-          if (!cancelled && clip.thumbnailDataUrl) {
-            setFullImageUrl(clip.thumbnailDataUrl);
-          }
-        });
+      // Debounce rapid hover sweeps (35ms) so gliding over 10 images doesn't spam full PNG decrypts
+      const timer = setTimeout(() => {
+        cliponApi
+          .getClipFullImage(clip.id)
+          .then((dataUrl) => {
+            setCachedFullImage(clip.id, dataUrl);
+            if (!cancelled) setFullImageUrl(dataUrl);
+          })
+          .catch(() => {
+            if (!cancelled && clip.thumbnailDataUrl) {
+              setFullImageUrl(clip.thumbnailDataUrl);
+            }
+          });
+      }, 35);
       return () => {
         cancelled = true;
+        clearTimeout(timer);
       };
+    } else {
+      setFullImageUrl(null);
     }
-  }, [clip]);
+  }, [clip?.id, clip?.content, clip?.kind, clip?.thumbnailDataUrl]);
+
+  const codeLines = React.useMemo(() => {
+    if (!clip || clip.kind !== "code") return [];
+    return clip.content.split(/\r?\n/);
+  }, [clip?.kind, clip?.content]);
+
+  const tokenizedVisibleLines = React.useMemo(() => {
+    if (codeLines.length === 0) return [];
+    const slice = expandAllCode
+      ? codeLines
+      : codeLines.slice(0, MAX_SYNTAX_HIGHLIGHT_LINES);
+    return slice.map((line) => tokenizeCodeLine(line));
+  }, [codeLines, expandAllCode]);
+
+  const lineCount = React.useMemo(() => {
+    if (!clip || !clip.content) return 0;
+    if (clip.kind === "code") return codeLines.length;
+    let count = 1;
+    for (let i = 0; i < clip.content.length; i++) {
+      if (clip.content.charCodeAt(i) === 10) count++;
+    }
+    return count;
+  }, [clip?.kind, clip?.content, codeLines.length]);
+
+  const contrastRatios = React.useMemo(() => {
+    if (!clip || clip.kind !== "color" || !clip.colorInfo) return null;
+    return computeContrastRatios(clip.colorInfo.r, clip.colorInfo.g, clip.colorInfo.b);
+  }, [clip?.kind, clip?.colorInfo]);
 
   if (!clip) {
     return (
@@ -107,10 +183,9 @@ export const ClipInspector: React.FC<ClipInspectorProps> = ({
   const triggerCopyBadge = (label: string, textToCopy: string) => {
     onCopyOnly(clip, true, textToCopy);
     setCopiedFeedback(label);
-    setTimeout(() => setCopiedFeedback(null), 1400);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedFeedback(null), 1400);
   };
-
-  const lineCount = clip.content ? clip.content.split(/\r?\n/).length : 0;
 
   return (
     <div className="flex-1 flex flex-col min-w-0 h-full bg-[var(--bg-panel)]">
@@ -277,33 +352,26 @@ export const ClipInspector: React.FC<ClipInspectorProps> = ({
                   ))}
                 </div>
 
-                {(() => {
-                  const ratios = computeContrastRatios(
-                    clip.colorInfo.r,
-                    clip.colorInfo.g,
-                    clip.colorInfo.b
-                  );
-                  return (
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-                        <span className="text-[var(--text-muted)] block text-[11px]">
-                          深色背景对比度 (#111317)
-                        </span>
-                        <span className="font-mono font-semibold text-[var(--text-primary)]">
-                          {ratios.onDark}
-                        </span>
-                      </div>
-                      <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
-                        <span className="text-[var(--text-muted)] block text-[11px]">
-                          纯白背景对比度 (#FFFFFF)
-                        </span>
-                        <span className="font-mono font-semibold text-[var(--text-primary)]">
-                          {ratios.onWhite}
-                        </span>
-                      </div>
+                {contrastRatios && (
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                      <span className="text-[var(--text-muted)] block text-[11px]">
+                        深色背景对比度 (#111317)
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                        {contrastRatios.onDark}
+                      </span>
                     </div>
-                  );
-                })()}
+                    <div className="p-2.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+                      <span className="text-[var(--text-muted)] block text-[11px]">
+                        纯白背景对比度 (#FFFFFF)
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                        {contrastRatios.onWhite}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -450,39 +518,49 @@ export const ClipInspector: React.FC<ClipInspectorProps> = ({
 
                 <div className="rounded-xl bg-[#0e1116] border border-[var(--border-subtle)] p-3 overflow-x-auto select-text">
                   <pre className="text-xs font-mono leading-5 m-0">
-                    {clip.content.split(/\r?\n/).map((line, lineIdx) => {
-                      const tokens = tokenizeCodeLine(line);
-                      return (
-                        <div key={lineIdx} className="table-row">
-                          <span className="table-cell pr-3 text-right select-none text-[#4e5666] text-[11px]">
-                            {lineIdx + 1}
-                          </span>
-                          <span className="table-cell whitespace-pre-wrap break-all text-[#e6e1d8]">
-                            {tokens.length === 0 ? "\u00A0" : null}
-                            {tokens.map((tok, tIdx) => {
-                              const cls =
-                                tok.type === "keyword"
-                                  ? "text-[#e07036] font-semibold"
-                                  : tok.type === "string"
-                                    ? "text-[#8ab87a]"
-                                    : tok.type === "number"
-                                      ? "text-[#d9a45b]"
-                                      : tok.type === "property"
-                                        ? "text-[#79a8d8]"
-                                        : tok.type === "comment"
-                                          ? "text-[#687080] italic"
-                                          : "";
-                              return (
-                                <span key={tIdx} className={cls}>
-                                  {tok.value}
-                                </span>
-                              );
-                            })}
-                          </span>
-                        </div>
-                      );
-                    })}
+                    {tokenizedVisibleLines.map((tokens, lineIdx) => (
+                      <div key={lineIdx} className="table-row">
+                        <span className="table-cell pr-3 text-right select-none text-[#4e5666] text-[11px]">
+                          {lineIdx + 1}
+                        </span>
+                        <span className="table-cell whitespace-pre-wrap break-all text-[#e6e1d8]">
+                          {tokens.length === 0 ? "\u00A0" : null}
+                          {tokens.map((tok, tIdx) => {
+                            const cls =
+                              tok.type === "keyword"
+                                ? "text-[#e07036] font-semibold"
+                                : tok.type === "string"
+                                  ? "text-[#8ab87a]"
+                                  : tok.type === "number"
+                                    ? "text-[#d9a45b]"
+                                    : tok.type === "property"
+                                      ? "text-[#79a8d8]"
+                                      : tok.type === "comment"
+                                        ? "text-[#687080] italic"
+                                        : "";
+                            return (
+                              <span key={tIdx} className={cls}>
+                                {tok.value}
+                              </span>
+                            );
+                          })}
+                        </span>
+                      </div>
+                    ))}
                   </pre>
+                  {!expandAllCode && codeLines.length > MAX_SYNTAX_HIGHLIGHT_LINES && (
+                    <div className="mt-2 pt-2 border-t border-white/10 flex items-center justify-between text-[11px] text-[#9aa2b1]">
+                      <span>
+                        已快速渲染前 {MAX_SYNTAX_HIGHLIGHT_LINES} 行（共 {codeLines.length} 行，粘贴时完整保留全部内容）
+                      </span>
+                      <button
+                        onClick={() => setExpandAllCode(true)}
+                        className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] hover:opacity-90 font-medium"
+                      >
+                        展开全部 {codeLines.length} 行
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -550,3 +628,5 @@ export const ClipInspector: React.FC<ClipInspectorProps> = ({
     </div>
   );
 };
+
+export const ClipInspector = React.memo(ClipInspectorInner);

@@ -96,6 +96,80 @@ function renderKindBadge(clip: ClipItem) {
   return iconMap[clip.kind];
 }
 
+interface ClipRowProps {
+  clip: ClipItem;
+  idx: number;
+  isSelected: boolean;
+  onHoverMove: (idx: number, clientX: number, clientY: number) => void;
+  onPaste: (clip: ClipItem, plainTextOnly?: boolean) => void;
+  onLockPreview: (idx: number) => void;
+  onTogglePin: (clip: ClipItem) => void;
+}
+
+const ClipRow = React.memo<ClipRowProps>(
+  ({ clip, idx, isSelected, onHoverMove, onPaste, onLockPreview, onTogglePin }) => (
+    <button
+      data-clip-idx={idx}
+      onMouseMove={(e) => onHoverMove(idx, e.clientX, e.clientY)}
+      onClick={(e) => onPaste(clip, e.shiftKey)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onLockPreview(idx);
+      }}
+      title="左键单击立即粘贴并关闭 · Shift+单击纯文本粘贴 · 右键仅固定预览"
+      className={`group w-full text-left px-2.5 py-2 rounded-lg border transition flex items-start gap-2.5 ${
+        isSelected
+          ? "bg-[var(--accent-soft)] border-[var(--accent)]/45"
+          : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
+      }`}
+    >
+      <div className="mt-0.5">{renderKindBadge(clip)}</div>
+
+      <div className="flex-1 min-w-0">
+        <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+          {clip.preview}
+        </div>
+        <div className="flex items-center gap-2 mt-1 text-[10.5px] text-[var(--text-muted)]">
+          <span className="truncate max-w-[115px]">{clip.sourceApp}</span>
+          <span>·</span>
+          <span>{formatRelativeTime(clip.updatedAt)}</span>
+          {clip.codeLanguage && (
+            <span className="px-1 rounded bg-[var(--bg-elevated)] text-[var(--accent)] font-mono uppercase text-[9.5px]">
+              {clip.codeLanguage}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-col items-end gap-1 shrink-0">
+        <div className="flex items-center gap-1">
+          <span
+            role="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTogglePin(clip);
+            }}
+            title={clip.isPinned ? "取消固定" : "固定条目 (Ctrl+P)"}
+            className={`p-0.5 rounded transition ${
+              clip.isPinned
+                ? "text-[var(--accent)] opacity-100"
+                : "text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Pin className={`w-3 h-3 ${clip.isPinned ? "fill-current" : ""}`} />
+          </span>
+          {idx < 9 && (
+            <kbd className="text-[9.5px] font-mono px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+              Alt+{idx + 1}
+            </kbd>
+          )}
+        </div>
+      </div>
+    </button>
+  )
+);
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>("history");
   const [category, setCategory] = useState<CategoryFilter>("all");
@@ -119,8 +193,10 @@ export const App: React.FC = () => {
   const clipsRef = useRef<ClipItem[]>([]);
   const selectedIndexRef = useRef<number>(0);
   const quickSelectRef = useRef<boolean>(false);
+  const searchRef = useRef<string>("");
   const categoryRef = useRef<CategoryFilter>("all");
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const loadRequestIdRef = useRef<number>(0);
 
   useEffect(() => {
     if (isTauriRuntime()) {
@@ -133,6 +209,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     clipsRef.current = clips;
   }, [clips]);
+
+  useEffect(() => {
+    searchRef.current = search;
+  }, [search]);
 
   useEffect(() => {
     categoryRef.current = category;
@@ -168,8 +248,11 @@ export const App: React.FC = () => {
 
   const loadClips = useCallback(async (q: string, cat: CategoryFilter) => {
     if (!isTauriRuntime()) return;
+    const reqId = ++loadRequestIdRef.current;
     try {
       const list = await cliponApi.getClips(q, cat, 300);
+      // Discard stale out-of-order responses from earlier search keystrokes
+      if (reqId !== loadRequestIdRef.current) return;
       clipsRef.current = list;
       setClips(list);
       if (!quickSelectRef.current) {
@@ -195,7 +278,7 @@ export const App: React.FC = () => {
 
     const unlistenPromises = [
       listen("clips-updated", () => {
-        loadClips(searchInputRef.current?.value || "", categoryRef.current);
+        loadClips(searchRef.current, categoryRef.current);
       }),
       listen<StackState>("stack-updated", (ev) => {
         setStack(ev.payload);
@@ -209,6 +292,8 @@ export const App: React.FC = () => {
         quickSelectRef.current = true;
         setQuickSelectMode(true);
         setActiveTab("history");
+        searchRef.current = "";
+        categoryRef.current = "all";
         setSearch("");
         setCategory("all");
         clipsRef.current = payload.clips || [];
@@ -288,12 +373,12 @@ export const App: React.FC = () => {
       try {
         const updated = await cliponApi.togglePinClip(clip.id);
         notify(updated.isPinned ? "已固定保留（免于自动清理）" : "已取消固定");
-        await loadClips(search, category);
+        // Backend emits `clips-updated` to refresh list cleanly (avoid duplicate IPC round-trip)
       } catch (err) {
         notify(String(err));
       }
     },
-    [category, loadClips, notify, search]
+    [notify]
   );
 
   const handlePushToStack = useCallback(
@@ -313,21 +398,46 @@ export const App: React.FC = () => {
     async (clip: ClipItem) => {
       try {
         await cliponApi.deleteClipItem(clip.id);
-        await loadClips(search, category);
         notify("条目及密文已彻底删除");
       } catch (err) {
         notify(String(err));
       }
     },
-    [category, loadClips, notify, search]
+    [notify]
   );
 
   const handleUpdateContent = useCallback(
     async (clip: ClipItem, newText: string) => {
       await cliponApi.updateClipContent(clip.id, newText);
-      await loadClips(search, category);
     },
-    [category, loadClips, search]
+    []
+  );
+
+  const handleRowHoverMove = useCallback((idx: number, clientX: number, clientY: number) => {
+    const prev = lastPointerPosRef.current;
+    if (!prev) {
+      lastPointerPosRef.current = { x: clientX, y: clientY };
+      return;
+    }
+    if (Math.hypot(clientX - prev.x, clientY - prev.y) >= 4) {
+      lastPointerPosRef.current = { x: clientX, y: clientY };
+      if (selectedIndexRef.current !== idx) {
+        selectedIndexRef.current = idx;
+        setSelectedIndex(idx);
+        if (isTauriRuntime()) {
+          cliponApi.syncPickerIndex(idx).catch(() => {});
+        }
+      }
+    }
+  }, []);
+
+  const handleLockPreview = useCallback(
+    (idx: number) => {
+      exitQuickSelect();
+      selectedIndexRef.current = idx;
+      setSelectedIndex(idx);
+    },
+    [exitQuickSelect]
   );
 
   const handleUpdateSettings = useCallback(async (next: AppSettings) => {
@@ -346,7 +456,6 @@ export const App: React.FC = () => {
       setComposerPin(false);
       setShowComposer(false);
       setSelectedIndex(0);
-      await loadClips(search, category);
       notify("已新建并加密保存条目");
     } catch (err) {
       notify(String(err));
@@ -414,6 +523,10 @@ export const App: React.FC = () => {
         e.preventDefault();
         setSelectedIndex((prev) => {
           const next = clips.length === 0 ? 0 : Math.min(prev + 1, clips.length - 1);
+          selectedIndexRef.current = next;
+          if (isTauriRuntime()) {
+            cliponApi.syncPickerIndex(next).catch(() => {});
+          }
           const row = listContainerRef.current?.querySelector(`[data-clip-idx="${next}"]`);
           row?.scrollIntoView({ block: "nearest" });
           return next;
@@ -422,6 +535,10 @@ export const App: React.FC = () => {
         e.preventDefault();
         setSelectedIndex((prev) => {
           const next = Math.max(prev - 1, 0);
+          selectedIndexRef.current = next;
+          if (isTauriRuntime()) {
+            cliponApi.syncPickerIndex(next).catch(() => {});
+          }
           const row = listContainerRef.current?.querySelector(`[data-clip-idx="${next}"]`);
           row?.scrollIntoView({ block: "nearest" });
           return next;
@@ -750,89 +867,18 @@ export const App: React.FC = () => {
                     <p>没有匹配的剪贴板记录</p>
                   </div>
                 ) : (
-                  clips.map((clip, idx) => {
-                    const isSelected = idx === selectedIndex;
-                    return (
-                      <button
-                        key={clip.id}
-                        data-clip-idx={idx}
-                        onMouseMove={(e) => {
-                          const prev = lastPointerPosRef.current;
-                          if (!prev) {
-                            lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
-                            return;
-                          }
-                          if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) >= 4) {
-                            lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
-                            if (selectedIndexRef.current !== idx) {
-                              selectedIndexRef.current = idx;
-                              setSelectedIndex(idx);
-                              if (isTauriRuntime()) {
-                                cliponApi.syncPickerIndex(idx).catch(() => {});
-                              }
-                            }
-                          }
-                        }}
-                        onClick={(e) => handlePaste(clip, e.shiftKey)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          exitQuickSelect();
-                          selectedIndexRef.current = idx;
-                          setSelectedIndex(idx);
-                        }}
-                        title="左键单击立即粘贴并关闭 · Shift+单击纯文本粘贴 · 右键仅固定预览"
-                        className={`group w-full text-left px-2.5 py-2 rounded-lg border transition flex items-start gap-2.5 ${
-                          isSelected
-                            ? "bg-[var(--accent-soft)] border-[var(--accent)]/45"
-                            : "bg-transparent border-transparent hover:bg-[var(--bg-hover)]"
-                        }`}
-                      >
-                        <div className="mt-0.5">{renderKindBadge(clip)}</div>
-
-                        <div className="flex-1 min-w-0">
-                          <div className="text-xs font-medium text-[var(--text-primary)] truncate">
-                            {clip.preview}
-                          </div>
-                          <div className="flex items-center gap-2 mt-1 text-[10.5px] text-[var(--text-muted)]">
-                            <span className="truncate max-w-[115px]">{clip.sourceApp}</span>
-                            <span>·</span>
-                            <span>{formatRelativeTime(clip.updatedAt)}</span>
-                            {clip.codeLanguage && (
-                              <span className="px-1 rounded bg-[var(--bg-elevated)] text-[var(--accent)] font-mono uppercase text-[9.5px]">
-                                {clip.codeLanguage}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-col items-end gap-1 shrink-0">
-                          <div className="flex items-center gap-1">
-                            <span
-                              role="button"
-                              tabIndex={-1}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleTogglePin(clip);
-                              }}
-                              title={clip.isPinned ? "取消固定" : "固定条目 (Ctrl+P)"}
-                              className={`p-0.5 rounded transition ${
-                                clip.isPinned
-                                  ? "text-[var(--accent)] opacity-100"
-                                  : "text-[var(--text-muted)] opacity-0 group-hover:opacity-100 hover:text-[var(--text-primary)]"
-                              }`}
-                            >
-                              <Pin className={`w-3 h-3 ${clip.isPinned ? "fill-current" : ""}`} />
-                            </span>
-                            {idx < 9 && (
-                              <kbd className="text-[9.5px] font-mono px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
-                                Alt+{idx + 1}
-                              </kbd>
-                            )}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })
+                  clips.map((clip, idx) => (
+                    <ClipRow
+                      key={clip.id}
+                      clip={clip}
+                      idx={idx}
+                      isSelected={idx === selectedIndex}
+                      onHoverMove={handleRowHoverMove}
+                      onPaste={handlePaste}
+                      onLockPreview={handleLockPreview}
+                      onTogglePin={handleTogglePin}
+                    />
+                  ))
                 )}
               </div>
 
@@ -893,7 +939,6 @@ export const App: React.FC = () => {
             onSettingsChange={handleUpdateSettings}
             onClearUnpinned={async () => {
               const count = await cliponApi.clearUnpinnedClips();
-              await loadClips(search, category);
               notify(`已清理 ${count} 条未固定历史（固定项已保留）`);
             }}
             onNotify={notify}

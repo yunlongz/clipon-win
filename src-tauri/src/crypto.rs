@@ -15,26 +15,36 @@ const E2EE_MAGIC: &[u8; 14] = b"CLIPON_E2EE_V1";
 
 #[derive(Clone)]
 pub struct CryptoVault {
-    key: [u8; KEY_LEN],
+    cipher: Aes256Gcm,
     key_protection_mode: String,
 }
 
 impl CryptoVault {
+    fn from_key_bytes(mut key: [u8; KEY_LEN], key_protection_mode: String) -> Result<Self, String> {
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Cipher init failed: {e}"))?;
+        // Scrub raw key material from stack after expanding into AES-256-GCM key schedule
+        key.fill(0);
+        Ok(Self {
+            cipher,
+            key_protection_mode,
+        })
+    }
+
     /// Loads or creates a 256-bit master key protected at rest by Windows DPAPI (`CryptProtectData`).
     /// On pooled VDI cloud desktops where a roaming `vault.dpapi` cannot be unprotected on a newly
     /// provisioned VM node, backs up `vault.dpapi.bak` and initializes a fresh DPAPI key gracefully.
     pub fn load_or_init(key_file: &Path) -> Result<Self, String> {
         if key_file.exists() {
             if let Ok(raw) = fs::read(key_file) {
-                if let Ok((key_bytes, mode)) = unprotect_master_key(&raw) {
+                if let Ok((mut key_bytes, mode)) = unprotect_master_key(&raw) {
                     if key_bytes.len() == KEY_LEN {
                         let mut key = [0u8; KEY_LEN];
                         key.copy_from_slice(&key_bytes);
-                        return Ok(Self {
-                            key,
-                            key_protection_mode: mode,
-                        });
+                        key_bytes.fill(0);
+                        return Self::from_key_bytes(key, mode);
                     }
+                    key_bytes.fill(0);
                 }
             }
             // Rotate unreadable/migrated DPAPI blob so pooled VDI desktops recover automatically
@@ -51,18 +61,12 @@ impl CryptoVault {
         let (protected, mode) = protect_master_key(&key)?;
         fs::write(key_file, protected)
             .map_err(|e| format!("Failed to persist protected vault key: {e}"))?;
-        Ok(Self {
-            key,
-            key_protection_mode: mode,
-        })
+        Self::from_key_bytes(key, mode)
     }
 
     #[cfg(test)]
     pub fn from_raw_key(key: [u8; KEY_LEN]) -> Self {
-        Self {
-            key,
-            key_protection_mode: "TestRawKey".to_string(),
-        }
+        Self::from_key_bytes(key, "TestRawKey".to_string()).expect("32-byte test key")
     }
 
     pub fn key_protection_label(&self) -> &str {
@@ -70,12 +74,11 @@ impl CryptoVault {
     }
 
     pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|e| format!("Cipher init failed: {e}"))?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
+        let ciphertext = self
+            .cipher
             .encrypt(nonce, plaintext)
             .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
         let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -88,10 +91,8 @@ impl CryptoVault {
         if payload.len() < NONCE_LEN + 16 {
             return Err("Encrypted payload too short".to_string());
         }
-        let cipher = Aes256Gcm::new_from_slice(&self.key)
-            .map_err(|e| format!("Cipher init failed: {e}"))?;
         let nonce = Nonce::from_slice(&payload[..NONCE_LEN]);
-        cipher
+        self.cipher
             .decrypt(nonce, &payload[NONCE_LEN..])
             .map_err(|_| "AES-256-GCM authentication/decryption failed".to_string())
     }
@@ -129,6 +130,7 @@ pub fn encrypt_e2ee_bundle(plaintext: &[u8], passphrase: &str) -> Result<Vec<u8>
 
     let cipher = Aes256Gcm::new_from_slice(&derived_key)
         .map_err(|e| format!("Cipher init failed: {e}"))?;
+    derived_key.fill(0);
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let ciphertext = cipher
@@ -166,6 +168,7 @@ pub fn decrypt_e2ee_bundle(bundle: &[u8], passphrase: &str) -> Result<Vec<u8>, S
 
     let cipher = Aes256Gcm::new_from_slice(&derived_key)
         .map_err(|e| format!("Cipher init failed: {e}"))?;
+    derived_key.fill(0);
     cipher
         .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
         .map_err(|_| "同步密码错误或加密文件已损坏（AES-256-GCM 校验失败）".to_string())
