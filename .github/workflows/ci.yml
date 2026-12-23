@@ -1,4 +1,4 @@
-name: Build, Test & Release Clipon Windows
+name: Build, Test & Release Clipon Windows (Pure-Rust Native)
 
 on:
   push:
@@ -16,84 +16,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
       - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
-      - name: Install & Test Frontend
-        run: |
-          npm ci
-          npm test
-          npm run build
 
       - name: Run Rust Unit & Integration Tests
-        working-directory: src-tauri
         run: cargo test --lib
 
-      - name: Build Release Binary
-        working-directory: src-tauri
-        run: cargo build --release --features tauri/custom-protocol
+      - name: Build Pure-Rust Zero-Dependency Release Binary
+        run: cargo build --release
 
-      - name: Stage Lite & Full Offline Release Assets
+      - name: Run Production Self-Test & Native Benchmarks
+        shell: pwsh
+        run: |
+          $exe = "target/release/clipon-win.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-test", "--report-file", "selftest.txt" -Wait -PassThru
+          if (Test-Path selftest.txt) { Get-Content selftest.txt }
+          if ($p.ExitCode -ne 0) { throw "Production self-test failed with exit code $($p.ExitCode)" }
+
+          $b = Start-Process -FilePath $exe -ArgumentList "--bench-native", "--report-file", "bench.txt" -Wait -PassThru
+          if (Test-Path bench.txt) { Get-Content bench.txt }
+          if ($b.ExitCode -ne 0) { throw "Native benchmark failed with exit code $($b.ExitCode)" }
+
+      - name: Stage Universal Single-File Portable Release Assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          Copy-Item -Force src-tauri/target/release/clipon-win.exe dist-release/clipon.exe
+          Copy-Item -Force target/release/clipon-win.exe dist-release/clipon.exe
           Copy-Item -Force docs/USER_GUIDE.md dist-release/USER_GUIDE.md
-
-          # On tag releases, also package a 100% self-contained offline zip bundling WebView2Runtime.
-          # Prefer dedicated EdgeWebView\Application over EdgeCore, sort numerically by [version]
-          # (never picking non-version dirs like "Optimized"), and exclude Installer/Copilot bloat (~55% smaller!).
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $picked = $null
-            foreach ($base in @(
-              "C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
-              "C:\Program Files\Microsoft\EdgeWebView\Application",
-              "C:\Program Files (x86)\Microsoft\EdgeCore",
-              "C:\Program Files\Microsoft\EdgeCore"
-            )) {
-              if (-not (Test-Path $base)) { continue }
-              $candidates = Get-ChildItem $base -Directory -ErrorAction SilentlyContinue |
-                Where-Object {
-                  ($_.Name -match '^\d+\.\d+\.\d+\.\d+$') -and
-                  (Test-Path (Join-Path $_.FullName "msedgewebview2.exe")) -and
-                  (Test-Path (Join-Path $_.FullName "msedge.dll")) -and
-                  (Test-Path (Join-Path $_.FullName "EBWebView\x64\EmbeddedBrowserWebView.dll"))
-                } |
-                Sort-Object { [version]$_.Name } -Descending
-              if ($candidates) {
-                $picked = $candidates | Select-Object -First 1
-                break
-              }
-            }
-            if ($picked) {
-              Write-Host "Bundling Slim Fixed WebView2 Runtime from: $($picked.FullName)"
-              $stageDir = "offline-stage\clipon-win-offline"
-              New-Item -ItemType Directory -Force -Path "$stageDir\WebView2Runtime" | Out-Null
-              Copy-Item -Force dist-release/clipon.exe "$stageDir\clipon.exe"
-              Copy-Item -Force dist-release/USER_GUIDE.md "$stageDir\使用说明书.md"
-              robocopy $picked.FullName "$stageDir\WebView2Runtime" /E /XD Installer /XF copilotapp.exe mscopilot.exe Copilot.dat *copilot* onnxruntime.dll msedge.exe msedge.exe.sig /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
-              if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
-              & 7z a -tzip -mx=7 dist-release/clipon-win-x64-offline-portable.zip ".\offline-stage\clipon-win-offline\*"
-              if ($LASTEXITCODE -ne 0) { throw "7z packaging failed with exit code $LASTEXITCODE" }
-            } else {
-              throw "No valid x64 WebView2 Runtime directory found on runner!"
-            }
-          }
+          $sz = (Get-Item dist-release/clipon.exe).Length / 1MB
+          Write-Host ("Universal Zero-WebView2 clipon.exe size: {0:N2} MB" -f $sz)
 
       - name: Upload Portable Executable Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: clipon-windows-x64-portable
+          name: clipon-windows-x64-native-portable
           path: |
             dist-release/clipon.exe
             dist-release/USER_GUIDE.md
@@ -102,7 +60,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "clipon. for Windows ${{ github.ref_name }} — Pure-Rust Zero-WebView2 Native"
+          generate_release_notes: true
           files: |
             dist-release/clipon.exe
-            dist-release/clipon-win-x64-offline-portable.zip
             dist-release/USER_GUIDE.md

@@ -1,0 +1,84 @@
+[package]
+name = "clipon-win"
+version = "2.0.0"
+description = "Clipon for Windows — Zero-dependency pure-Rust native encrypted clipboard manager"
+authors = ["yunlongz"]
+license = "MIT"
+repository = "https://github.com/yunlongz/clipon-win"
+edition = "2021"
+
+[lib]
+name = "clipon_win_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clipon-win"
+path = "src/main.rs"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[dependencies]
+# Pure-Rust native GUI + upgraded multi-frame LRU AVX2/SSE4.1 dirty-tile CPU rasterizer
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts", "bytemuck"] }
+egui-winit = { version = "0.37.0", default-features = false, features = ["clipboard", "bytemuck"] }
+egui_system_font_provider = "0.37.0"
+ahash = { version = "0.8", default-features = false, features = ["no-rng", "std"] }
+constify = "0.0.1"
+strength_reduce = "0.2.4"
+memmap2 = "0.9"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = "0.4.8"
+bytemuck = "1.25"
+
+# Native system tray & global hotkeys
+tray-icon = { version = "0.28.0", default-features = false }
+global-hotkey = "0.11.0"
+
+# Core encrypted vault, SQLite, clipboard, and sync engine
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+arboard = "3.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_Security_Cryptography",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse"
+] }
+
+[profile.dev]
+debug = 0
+
+# Keep CPU software rasterizer & image codec blazing fast even during debug testing
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.test]
+debug = 0
+
+[profile.release]
+debug = 0
+strip = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1

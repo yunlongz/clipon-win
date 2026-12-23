@@ -1,6 +1,6 @@
 # clipon. for Windows
 
-对标 **LAN-SOLO (`lan-solo.com`)** 旗下原生剪贴板效率工具 **`clipon.`** 打造的 Windows 10/11 原生桌面应用。基于 **Tauri 2 + Rust + React 19 + TypeScript** 构建，遵循 **本地优先（Local-First）、零遥测（Zero Telemetry）、落盘全加密（DPAPI + AES-256-GCM）、全键盘与单击极速流** 的设计哲学。
+对标 **LAN-SOLO (`lan-solo.com`)** 旗下原生剪贴板效率工具 **`clipon.`** 打造的 Windows 10/11 纯原生桌面应用。**v2.0 起全面重构为 100% 纯 Rust 原生 GUI（`egui` + AVX2/SSE4.1 SIMD CPU 脏块软光栅渲染 + Win32 原生钩子/托盘）**——**零 WebView2、零 Edge、零 GPU 驱动依赖、零 Electron/Chromium 进程**，单个可执行文件在任何 Win10 / Win11 / LTSC / 断网内网云桌面（VDI）双击秒开，遵循 **本地优先（Local-First）、零遥测（Zero Telemetry）、落盘全加密（DPAPI + AES-256-GCM）、全键盘与单击极速流** 的设计哲学。
 
 > 📖 **新手与进阶必读**：[**点击查看《clipon. for Windows 完整使用说明书》(docs/USER_GUIDE.md)**](./docs/USER_GUIDE.md) · [系统架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
 
@@ -64,34 +64,27 @@
 ## 本地构建与测试指南
 
 ### 环境依赖
-- **Windows 10 / 11 (x64)**
-- **Node.js** `v20+`
-- **Rust** `1.85+`（`x86_64-pc-windows-msvc`）与 **MSVC C++ Build Tools / Windows SDK**
-- **Microsoft Edge WebView2 Runtime**（Windows 10/11 系统内置）
+- **Windows 10 / 11 / LTSC / 企业内网 VDI (x64)** — **无需 WebView2、无需 Edge、无需 Node.js、无需 GPU 驱动**
+- 仅本地源码编译需要：**Rust** `1.95+`（`x86_64-pc-windows-msvc`）与 **MSVC C++ Build Tools / Windows SDK**
 
 ### 常用命令
 
 ```powershell
-# 1. 安装前端依赖
-npm install
-
-# 2. 运行前端单元测试 (Vitest)
-npm test
-
-# 3. 运行前端生产构建 (TypeScript + Vite)
-npm run build
-
-# 4. 运行 Rust 后端加密、分类器、粘贴栈、键盘钩子、SQLite 与端到端同步测试
-cd src-tauri
+# 1. 运行全量 Rust 单元测试（加密、分类器、零拷贝检索、词法高亮、粘贴栈、键盘钩子、端到端同步）
 cargo test --lib
 
-# 5. 编译独立可运行的 Windows Release 桌面程序
-cargo build --release --features tauri/custom-protocol
+# 2. 编译独立可运行的纯 Rust 零依赖 Windows Release 单文件
+cargo build --release
+
+# 3. 运行 9 项生产级全链路自检（含无头纯 CPU 原生界面渲染验证）
+.\target\release\clipon-win.exe --self-test
+
+# 4. 运行原生性能基准测试
+.\target\release\clipon-win.exe --bench-native
 ```
 
-编译产物与 GitHub Releases 下载选择：
-- **单文件智能兼容版 (`clipon.exe`, ~11 MB)**：自动复用系统 WebView2 或本机 Microsoft Edge (`EdgeCore`) 内核，完美兼容未注册当前账户 WebView2 注册表项的企业内网云桌面（VDI）。
-- **内网零依赖离线全内置版 (`clipon-win-x64-offline-portable.zip`)**：自带 `WebView2Runtime/` 固定内核目录，适用于连 Edge 浏览器都未安装且断网的纯内网机器 / Win10 LTSC，解压即用。
+编译产物与 GitHub Releases 下载：
+- **唯一全能单文件 (`clipon.exe`, ~9 MB)**：100% 纯 Rust 原生渲染，彻底告别 487 MB WebView2 离线包；自带 CPU 软光栅渲染（稳态 `< 1ms/帧`，常驻私用内存 ~4 MB），在未安装 WebView2/Edge、无管理员权限、无显卡驱动的断网内网机 / Win10 LTSC / 企业云桌面均可直接双击运行，并无缝兼容 `v1.x` 既有加密历史库。
 
 ---
 

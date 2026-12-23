@@ -1,7 +1,7 @@
 # clipon. for Windows — 完整使用说明书
 
-> **版本**：v1.2.1  
-> **适用系统**：Windows 10 / Windows 11 / 企业内网云桌面 (VDI) (64-bit)  
+> **版本**：v2.0.0（Pure-Rust Zero-WebView2 Native）  
+> **适用系统**：Windows 10 / Windows 11 / Win10 LTSC / 企业内网云桌面 (VDI) (64-bit，零运行时依赖)  
 > **核心理念**：本地优先（Local-First）· 零遥测（Zero Telemetry）· 落盘全加密（DPAPI + AES-256-GCM）· 键鼠混合极速流
 
 ---
@@ -23,14 +23,11 @@
 
 ## 1. 快速上手：启动、常驻与托盘菜单
 
-### 1.1 启动、版本选择与企业云桌面兼容
-- **单文件智能兼容版（`clipon.exe`，约 11 MB，99% 场景推荐）**：
-  - 双击即可直接运行。
-  - **企业云桌面 / VDI 专项优化（v1.2.0+）**：许多政企/银行云桌面虽然预装了 Microsoft Edge 浏览器，但当前登录的域账号下未注册 `WebView2 Runtime` 注册表项（旧版会报 `Could not find the WebView2 Runtime`）。`v1.2.0` 起程序启动时会自动扫描并复用本机已有的 `Microsoft\EdgeCore` / 其它账户下的 `EdgeWebView` 内核，**无需安装、无需联网、无需管理员权限即可单文件直接启动**。
-  - 同时自动将渲染缓存与加密库挂载到有写入权限的用户目录，并兼容池化云桌面（Pooled VDI）节点漂移后的 DPAPI 密钥自动恢复。
-- **内网零依赖离线全内置版（`clipon-win-x64-offline-portable.zip`）**：
-  - 专为**彻底卸载了 Edge 浏览器且完全断网的纯内网裸机 / Win10 LTSC** 准备。包内自带 `WebView2Runtime/` 独立渲染内核目录，解压后直接双击里面的 `clipon.exe` 即可 100% 离线运行。
-- **静默后台启动与诊断参数**：支持 `clipon.exe --minimized` 静默后台启动；若云桌面虚拟显卡驱动异常，支持 `clipon.exe --disable-gpu` 软渲染兼容模式；在终端运行 `clipon.exe --diag-webview2` 可输出本机 WebView2 / EdgeCore 探测诊断报告。
+### 1.1 启动与零依赖全平台兼容（v2.0.0+）
+- **唯一全能单文件（`clipon.exe`，约 9 MB，100% 离线零依赖）**：
+  - `v2.0.0` 起彻底移除 WebView2 / Edge / Chromium 依赖，采用纯 Rust 原生界面与 SIMD CPU 软光栅渲染（无需任何运行库、无需安装器、无需显卡驱动、无需联网、无需管理员权限）。
+  - 无论是纯净版 Win10 LTSC、彻底卸载了 Edge 的内网裸机，还是锁定权限的政企云桌面（VDI），直接双击 `clipon.exe` 即可毫秒级启动；且 100% 无缝兼容 `v1.x` 在 `%APPDATA%\com.lansolo.clipon.win` 中保存的既有加密数据与设置。
+- **静默后台启动与自检参数**：支持 `clipon.exe --minimized` 静默后台启动；运行 `clipon.exe --self-test` 可执行 9 项全链路加密/剪贴板/界面自检；运行 `clipon.exe --bench-native` 可输出本机性能基准报告。
 - **单实例保护**：重复双击 `clipon.exe` 不会启动多个后台进程，而是自动唤醒当前已运行的 `clipon.` 面板。
 - **关闭按钮行为**：点击面板右上角的 `×` 或按 `Esc`，窗口会**隐藏至右下角系统托盘**继续后台监听剪贴板，不会退出程序。
 
@@ -220,7 +217,5 @@
 3. **Q：复制了某段内容但没出现在历史记录里，可能是什么原因？**
    - **A**：请检查两点：① 系统托盘或窗口顶部状态按钮是否处于 **「已暂停」** 状态（点击切回绿色的「监听中」即可）；② 来源软件或文本内容是否命中了「规则与安全」中的隐私排除规则（例如来自密码管理器或带 Windows 隐私剪贴板标记）。
 
-4. **Q：在企业云桌面 / 内网办公机上曾经提示 `Could not find the WebView2 Runtime` 怎么办？**
-   - **A**：请升级到 **`v1.2.0` 及以上版本**：
-     - 如果桌面装有 **Microsoft Edge 浏览器**，直接下载单文件 `clipon.exe` 即可——程序会自动搜寻并绑定系统内的 `EdgeCore` 共享内核，零安装直接启动；
-     - 如果电脑**既没有安装 Edge，又处于断网内网且无管理员权限**，请从 GitHub Releases 下载 **`clipon-win-x64-offline-portable.zip`**（内置 `WebView2Runtime` 目录），解压到任意文件夹双击 `clipon.exe` 即可运行。
+4. **Q：在没有安装 Microsoft Edge / WebView2 的 Win10 或企业云桌面上会报错吗？**
+   - **A**：升级到 **`v2.0.0` 纯 Rust 原生版**后，程序**不再依赖 WebView2、Edge 或任何第三方运行库**，也不需要下载 487 MB 的离线压缩包——直接拷贝单个 `clipon.exe`（约 9 MB）双击即可运行，且私用内存仅约 4–10 MB。

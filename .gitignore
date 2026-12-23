@@ -1,13 +1,5 @@
-# Node / Frontend
-node_modules/
-dist/
-dist-ssr/
-*.local
-
-# Rust / Tauri build artifacts
-src-tauri/target/
-src-tauri/gen/
-src-tauri/WixTools/
+# Rust build artifacts
+target/
 release/
 
 # Local encrypted databases, keys & logs
