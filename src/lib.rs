@@ -487,7 +487,7 @@ pub fn run_native_benchmarks() -> Result<String, String> {
     let _ = fs::remove_dir_all(&root);
 
     Ok(format!(
-        "=== Clipon v2.0.0 Pure-Rust Native Benchmarks (600 clips, 1.5x HiDPI 1350x870, --release) ===\n\
+        "=== Clipon v2.0.1 Pure-Rust Native Benchmarks (600 clips, 1.5x HiDPI 1350x870, --release) ===\n\
          query_clips (deep clone, 50x):             {:6.3} ms ({:.4} ms/q, hits={clone_hits})\n\
          query_clip_refs (Arc zero-copy, 50x):      {:6.3} ms ({:.4} ms/q, hits={ref_hits})\n\
          overlay-open fetch clone (300x50):         {:6.3} ms ({:.4} ms/open, hits={open_clone_hits})\n\

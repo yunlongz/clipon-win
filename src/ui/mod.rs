@@ -300,11 +300,10 @@ impl CliponUiApp {
     }
 
     fn sync_prevent_blur_flag(&self) {
-        let prevent = self.active_tab == ActiveTab::Settings
-            || self.active_tab == ActiveTab::Snippets
-            || self.show_composer
-            || self.inspector.is_editing;
-        set_prevent_blur_auto_hide(prevent);
+        // Pure-Rust egui renders all dropdowns/editors inside our own HWND (no external OS modal
+        // pickers), and hiding preserves in-memory drafts. Always allow clicking outside to
+        // auto-hide the AlwaysOnTop overlay across all 4 tabs (History/Stack/Snippets/Settings).
+        set_prevent_blur_auto_hide(false);
     }
 
     pub fn render_ui(&mut self, ctx: &Context, ui: &mut Ui) -> UiFrameSignals {
@@ -1680,6 +1679,23 @@ mod tests {
             vec![egui::Event::PointerMoved(Pos2::new(empty_x + 25.0, empty_y + 8.0))],
         );
         assert!(drag_sig.start_window_drag, "Dragging empty top-bar space must initiate drag");
+
+        // 5. Regression check: Snippets & Settings tabs must NEVER block click-outside blur auto-hide
+        let c_snip = app.last_tab_rects[2].center();
+        click_at(&ctx, &mut app, c_snip.x, c_snip.y);
+        assert_eq!(app.active_tab, ActiveTab::Snippets);
+        assert!(
+            !crate::runtime::prevent_blur_auto_hide(),
+            "Snippets tab must allow auto-hide when clicking outside"
+        );
+
+        let c_sett = app.last_tab_rects[3].center();
+        click_at(&ctx, &mut app, c_sett.x, c_sett.y);
+        assert_eq!(app.active_tab, ActiveTab::Settings);
+        assert!(
+            !crate::runtime::prevent_blur_auto_hide(),
+            "Settings/Rules tab must allow auto-hide when clicking outside"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

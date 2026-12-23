@@ -1,6 +1,6 @@
 [package]
 name = "clipon-win"
-version = "2.0.0"
+version = "2.0.1"
 description = "Clipon for Windows — Zero-dependency pure-Rust native encrypted clipboard manager"
 authors = ["yunlongz"]
 license = "MIT"
